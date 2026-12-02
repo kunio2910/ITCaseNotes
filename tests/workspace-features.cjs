@@ -54,6 +54,12 @@ const assert = require('node:assert/strict');
   await page.locator('#message-form [type="submit"]').click();
   assert.match(await page.locator('.notebook').textContent(),/Kiểm tra máy in thứ sáu/);
   assert.equal(await page.locator('.notebook .message-actions').evaluate(node => getComputedStyle(node).justifyContent),'center');
+  await page.evaluate(() => {
+    window.__itcnCopiedText = "";
+    Object.defineProperty(navigator, "clipboard", {configurable:true, value:{writeText: value => { window.__itcnCopiedText = value; return Promise.resolve(); }}});
+  });
+  await page.locator('.notebook').filter({hasText:'Nhắc lịch bảo trì'}).locator('[data-message-action="copy"]').click();
+  assert.equal(await page.evaluate(() => window.__itcnCopiedText),'Kiểm tra máy in thứ sáu');
   await page.locator('[data-message-action="open"]').click();
   assert.equal(await page.locator('.message-modal').count(),1);
   assert.match(await page.locator('.message-modal-content').innerHTML(),/<(strong|b)>/i);
