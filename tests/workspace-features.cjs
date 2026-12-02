@@ -54,6 +54,8 @@ const assert = require('node:assert/strict');
   await page.locator('#message-form [type="submit"]').click();
   assert.match(await page.locator('.notebook').textContent(),/Kiểm tra máy in thứ sáu/);
   assert.equal(await page.locator('.notebook .message-actions').evaluate(node => getComputedStyle(node).justifyContent),'center');
+  assert.equal(await page.locator('.notebook .message-actions').evaluate(node => getComputedStyle(node).flexWrap),'nowrap');
+  assert.ok(await page.locator('.notebook .message-actions').evaluate(node => node.getBoundingClientRect().height <= 34));
   await page.evaluate(() => {
     window.__itcnCopiedText = "";
     Object.defineProperty(navigator, "clipboard", {configurable:true, value:{writeText: value => { window.__itcnCopiedText = value; return Promise.resolve(); }}});
@@ -266,6 +268,8 @@ const assert = require('node:assert/strict');
   await page.locator('[data-review-key="cases"]').click();
   await page.locator('[data-view="messages"]').click();
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  assert.equal(await page.locator('.notebook .message-actions').evaluate(node => getComputedStyle(node).flexWrap),'nowrap');
+  assert.ok(await page.locator('.notebook .message-actions').evaluate(node => node.getBoundingClientRect().height <= 32));
   await page.screenshot({path:path.resolve(__dirname,'../messages-mobile-preview.png'),fullPage:true});
   await page.locator('[data-view="cases"]').click();
   await page.screenshot({path:path.resolve(__dirname,'../modern-mobile-preview.png'),fullPage:true});

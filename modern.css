@@ -429,7 +429,9 @@ button:focus-visible, a:focus-visible, select:focus-visible, input:focus-visible
 .notebook-cover strong { font-size:20px; }
 .notebook-cover small { margin-top:auto; color:#536985; }
 .notebook-excerpt { white-space:pre-wrap; display:-webkit-box; -webkit-line-clamp:5; -webkit-box-orient:vertical; overflow:hidden; }
-.notebook .message-actions { margin-top:14px; justify-content:center; }
+.notebook .message-actions { margin-top:14px; justify-content:center; gap:6px; flex-wrap:nowrap; }
+.notebook .message-actions .button { flex:1 1 0; min-width:0; min-height:32px; padding-inline:5px; gap:4px; font-size:11px; white-space:nowrap; }
+.notebook .message-actions .button .icon { width:13px; height:13px; }
 .message-modal { position:fixed; inset:0; z-index:80; display:grid; place-items:center; padding:24px; background:rgba(5,10,18,.62); backdrop-filter:blur(3px); }
 .message-dialog { position:relative; width:min(680px,100%); max-height:min(760px,calc(100dvh - 48px)); overflow:auto; padding:30px; border:1px solid var(--line); border-radius:20px; background:var(--surface); color:var(--ink); box-shadow:0 24px 80px #0a162a66; }
 .message-dialog h2 { margin:8px 0 22px; color:var(--navy-900); }
@@ -450,4 +452,5 @@ button:focus-visible, a:focus-visible, select:focus-visible, input:focus-visible
   .messages-toolbar .button { min-height:44px; }
   .message-modal { padding:16px; }
   .message-dialog { max-height:calc(100dvh - 32px); padding:24px 18px; border-radius:16px; }
+  .notebook .message-actions .button { min-height:30px; padding-inline:3px; font-size:10px; }
 }
