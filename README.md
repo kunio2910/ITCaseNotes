@@ -24,6 +24,6 @@ Sau đó truy cập `http://localhost:4173`.
 
 ## Ghi chú triển khai
 
-Đây là bản static frontend theo mockup trong tài liệu mô tả. `app.js` đã cấu hình Apps Script Web App để tải dữ liệu từ Google Sheet khi mở app, đưa dữ liệu mẫu lên nếu Sheet đang trống và đồng bộ các thao tác thêm/sửa/xóa mềm sau đó.
+Đây là ứng dụng static frontend. `app.js` đã cấu hình Apps Script Web App để tải dữ liệu từ Google Sheet khi mở app và đồng bộ các thao tác thêm/sửa/xóa mềm. Dữ liệu trên máy, hàng chờ đồng bộ và bản nháp được giữ qua lần tải lại trang. Xem `FEATURES.md` để sử dụng tìm kiếm chung, mẫu lời nhắn, nhật ký, lịch sử phiên bản và xuất hướng dẫn.
 
 Apps Script cần có các action `bootstrap`, `upsertCase`, `upsertNote` và `upsertCategory`, đồng thời lưu `SPREADSHEET_ID` trong Script Properties. Không đưa client secret hoặc API key vào repository.

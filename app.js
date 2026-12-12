@@ -1,6 +1,8 @@
 (() => {
   const STORAGE_KEY = "it-case-notes-preferences-v1";
   const LEGACY_STORAGE_KEY = "it-case-notes-v1";
+  const WORKSPACE_KEY = "it-case-notes-workspace-v2";
+  const DRAFTS_KEY = "it-case-notes-drafts-v1";
   const APPS_SCRIPT_URL = "https://script.google.com/macros/s/AKfycbztFNsgy97o330lkOpT9zEpGuk2brnA5d29lHa9J4d9lCl2HM-A9i1BahruAqiv8VEAVA/exec";
   const cloudState = { status: "Đang kết nối", syncing: false };
   const categoryColors = ["#287fd6", "#e89927", "#eb5d3f", "#7156c7", "#21a36d", "#3c526c", "#d34a8b", "#5c8c2f"];
@@ -175,56 +177,210 @@
   const formatDate = (value) => new Intl.DateTimeFormat("vi-VN", { day: "2-digit", month: "2-digit", year: "numeric" }).format(new Date(value));
   const formatDateTime = (value) => new Intl.DateTimeFormat("vi-VN", { day: "2-digit", month: "2-digit", year: "numeric", hour: "2-digit", minute: "2-digit" }).format(new Date(value));
   const tagClass = (tag) => /máy|windows|hp|usb/i.test(tag) ? "green" : /driver|mạng|sharepoint|duplex/i.test(tag) ? "purple" : /microsoft|outlook|smtp/i.test(tag) ? "red" : "";
-  const getStored = () => {
-    try { return JSON.parse(localStorage.getItem(STORAGE_KEY) || "null"); } catch { return null; }
-  };
+  function readStoredValue(key, fallback = null) {
+    try { return JSON.parse(localStorage.getItem(key) || "null") ?? fallback; } catch { return fallback; }
+  }
+  const getStored = () => readStoredValue(STORAGE_KEY);
   const stored = getStored() || {};
-  try { localStorage.removeItem(LEGACY_STORAGE_KEY); } catch {}
+  const legacyWorkspace = readStoredValue(LEGACY_STORAGE_KEY, {});
+  const cachedWorkspace = readStoredValue(WORKSPACE_KEY, legacyWorkspace);
+  const cachedItems = (key) => Array.isArray(cachedWorkspace[key]) ? cachedWorkspace[key].filter(item => item && typeof item.id === "string") : [];
   const state = {
-    cases: [], notes: [], categories: [],
+    cases: cachedItems("cases"), notes: cachedItems("notes"), categories: Array.isArray(cachedWorkspace.categories) && cachedWorkspace.categories.length ? cachedWorkspace.categories : ["Khác"],
     view: "cases", selectedId: null, editingId: null, search: "", category: "Tất cả", status: "Tất cả", time: "Mới nhất",
     noteSelectedId: null, noteEditingId: null, noteSearch: "", noteCategory: "Tất cả", messageEditor: null, messagePopupId: null,
     theme: stored?.theme || "light", pageSize: stored?.pageSize || "20", pendingAttachments: [], pendingAttachmentsReady: false, lightbox: null, cloudinaryOpen: false,
-    categoryIcons: {}, customTemplates: null, sortOrders: stored?.sortOrders || {}, purgedIds: new Set(), formDraft: null, editor: null, richSelection: null
+    categoryIcons: cachedWorkspace.categoryIcons || {}, customTemplates: cachedWorkspace.customTemplates ?? null, sortOrders: stored?.sortOrders || {}, purgedIds: new Set(cachedWorkspace.purgedIds || []), formDraft: null, editor: null, richSelection: null,
+    messageSearch: "", messageGroupFilter: "", messageLayout: stored?.messageLayout || "cards", messageCopyId: null, messageVariables: {},
+    listDensity: stored?.listDensity || "comfortable", moreOpen: false, filtersOpen: false, quickCapture: null, activeDraftId: null
   };
-
-  const save = () => localStorage.setItem(STORAGE_KEY, JSON.stringify({ theme: state.theme, pageSize: state.pageSize, sortOrders: state.sortOrders }));
+  state.selectedId = state.cases.find(item => !item.deleted)?.id || null;
+  state.noteSelectedId = state.notes.find(item => !item.deleted)?.id || null;
+  let storageWarningShown = false;
+  const storageFailures = new Set();
+  function writeStoredValue(key, value) {
+    try {
+      localStorage.setItem(key, JSON.stringify(value));
+      storageFailures.delete(key);
+      cloudState.storageError = storageFailures.size > 0;
+      return true;
+    } catch (error) {
+      storageFailures.add(key);
+      cloudState.storageError = true;
+      cloudState.status = "Chưa lưu được trên máy";
+      if (!storageWarningShown) {
+        storageWarningShown = true;
+        queueMicrotask(() => toast("Bộ nhớ trình duyệt không khả dụng hoặc đã đầy. Hãy xuất bản sao trước khi đóng trang.", "error"));
+      }
+      console.error("Không thể lưu dữ liệu trình duyệt", error);
+      return false;
+    }
+  }
+  function mergePersistedWorkspace() {
+    const incoming = readStoredValue(WORKSPACE_KEY, {});
+    for (const [key, receipt] of Object.entries(incoming.syncReceipts || {})) {
+      const current = syncReceipts.get(key);
+      if (!current || receipt.queuedAt > current.queuedAt) syncReceipts.set(key, receipt);
+    }
+    const acknowledged = (key, payload) => {
+      const receipt = syncReceipts.get(key);
+      return receipt && (receipt.queueId === payload.queueId || receipt.queuedAt > (payload.queuedAt || 0));
+    };
+    for (const [key, payload] of Array.isArray(incoming.pendingSync) ? incoming.pendingSync : []) {
+      if (!payload?.action || acknowledged(key, payload)) continue;
+      const current = pendingSync.get(key);
+      if (!current || (payload.queuedAt || 0) > (current.queuedAt || 0)) pendingSync.set(key, payload);
+    }
+    for (const [key, payload] of pendingSync) if (acknowledged(key, payload)) pendingSync.delete(key);
+    for (const id of incoming.purgedIds || []) state.purgedIds.add(id);
+    const mergeItems = (local, remote) => {
+      const items = new Map(local.map(item => [item.id, item]));
+      for (const item of Array.isArray(remote) ? remote : []) {
+        const current = items.get(item.id);
+        if (!current || new Date(item.updatedAt || 0).getTime() > new Date(current.updatedAt || 0).getTime()) items.set(item.id, item);
+      }
+      return [...items.values()].filter(item => !state.purgedIds.has(item.id));
+    };
+    state.cases = mergeItems(state.cases, incoming.cases);
+    state.notes = mergeItems(state.notes, incoming.notes);
+  }
+  function save(options = {}) {
+    if (!options.replace) mergePersistedWorkspace();
+    writeStoredValue(STORAGE_KEY, { theme: state.theme, pageSize: state.pageSize, sortOrders: state.sortOrders, messageLayout: state.messageLayout, listDensity: state.listDensity });
+    const workspaceSaved = writeStoredValue(WORKSPACE_KEY, {
+      version: 2, cases: state.cases, notes: state.notes, categories: state.categories,
+      categoryIcons: state.categoryIcons, customTemplates: state.customTemplates,
+      purgedIds: [...state.purgedIds], pendingSync: [...pendingSync.entries()], syncReceipts:Object.fromEntries(syncReceipts), updatedAt: new Date().toISOString()
+    });
+    cloudState.storageError = storageFailures.size > 0;
+    if (workspaceSaved) {
+      try { localStorage.removeItem(LEGACY_STORAGE_KEY); } catch {}
+    }
+    return workspaceSaved;
+  }
   async function cloudRequest(payload) {
     if (!APPS_SCRIPT_URL) return null;
+    const {queueId, queuedAt, ...requestPayload} = payload;
+    payload = requestPayload;
     // Keep extended fields in a versioned envelope supported by the existing Sheet schema.
-    if (payload.item) { const item = payload.item; payload = { ...payload, item: { ...item, attachments: [...(item.attachments || []).filter(file => file.type !== "itcn-metadata"), {type:"itcn-metadata", version:1, kind:item.kind || (item.status || item.resolution ? "case" : "note"), verifiedAt:item.verifiedAt || null, linkedIds:item.linkedIds || [], referenceUrl:item.referenceUrl || "", color:safeTopicColor(item.color), tags:item.tags || [], configuration:item.configuration || null}] } }; }
-    const response = await fetch(APPS_SCRIPT_URL, { method: "POST", headers: { "Content-Type": "text/plain;charset=utf-8" }, body: JSON.stringify(payload) });
+    if (payload.item) {
+      const item = payload.item;
+      const metadata = {type:"itcn-metadata", version:1, kind:item.kind || (item.status || item.resolution ? "case" : "note"), verifiedAt:item.verifiedAt || null, linkedIds:item.linkedIds || [], referenceUrl:item.referenceUrl || "", color:safeTopicColor(item.color), tags:item.tags || [], configuration:item.configuration || null, stepProgress:item.stepProgress || {}, workLog:item.workLog || [], revisions:item.revisions || [], messageGroup:item.messageGroup || "", pinned:Boolean(item.pinned)};
+      payload = {...payload, item:{...item, attachments:[...(item.attachments || []).filter(file => file.type !== "itcn-metadata"), metadata]}};
+    }
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 20000);
+    let response;
+    try {
+      response = await fetch(APPS_SCRIPT_URL, { method: "POST", headers: { "Content-Type": "text/plain;charset=utf-8" }, body: JSON.stringify(payload), signal:controller.signal });
+    } finally { clearTimeout(timeout); }
     if (!response.ok) throw new Error(`Apps Script trả về HTTP ${response.status}`);
     const result = await response.json();
     if (!result.ok) throw new Error(result.error || "Apps Script không xử lý được yêu cầu");
     return result;
   }
-  const pendingSync = new Map();
+  const pendingSync = new Map((Array.isArray(cachedWorkspace.pendingSync) ? cachedWorkspace.pendingSync : []).filter(entry => Array.isArray(entry) && entry[1]?.action).map(([key, payload]) => [key, {...payload, queueId:payload.queueId || uid(), queuedAt:payload.queuedAt || Date.now()}]));
+  const syncReceipts = new Map(Object.entries(cachedWorkspace.syncReceipts || {}));
+  const hasLegacyData = [legacyWorkspace.cases, legacyWorkspace.notes, legacyWorkspace.categories].some(Array.isArray);
+  if (cachedWorkspace === legacyWorkspace && hasLegacyData) {
+    for (const item of state.cases) pendingSync.set(`upsertCase:${item.id}`, {action:"upsertCase", item:JSON.parse(JSON.stringify(item)), queueId:uid(), queuedAt:Date.now()});
+    for (const item of state.notes) pendingSync.set(`upsertNote:${item.id}`, {action:"upsertNote", item:JSON.parse(JSON.stringify(item)), queueId:uid(), queuedAt:Date.now()});
+    for (const name of state.categories) pendingSync.set(`upsertCategory:${name}`, {action:"upsertCategory", name, queueId:uid(), queuedAt:Date.now()});
+  }
   const syncQueues = new Map();
+  let retryTimer = null;
+  let retryDelay = 5000;
   function updateSync(status) {
+    if (cloudState.storageError) status = "Chưa lưu được trên máy";
     cloudState.status = status;
     if (status === "Đã đồng bộ" || status === "Đã tải từ Google Sheet") cloudState.lastSync = new Date();
     document.querySelectorAll(".sync-label").forEach(node => { node.textContent = `${status}${cloudState.lastSync ? ` · ${cloudState.lastSync.toLocaleTimeString("vi-VN")}` : ""}`; });
+    document.querySelectorAll(".sync-status").forEach(node => { node.dataset.state = getSyncState(); });
+    document.querySelectorAll("[data-item-sync-id], [data-item-sync]").forEach(node => {
+      const item = [...state.cases, ...state.notes].find(entry => entry.id === (node.dataset.itemSyncId || node.dataset.itemSync));
+      if (item) node.textContent = getItemSyncStatus(item);
+    });
+  }
+  function getSyncState() {
+    if (cloudState.storageError) return "error";
+    if (navigator.onLine === false || cloudState.status.includes("Ngoại tuyến")) return "offline";
+    if (pendingSync.size || cloudState.status.includes("Đang") || cloudState.status.includes("chờ")) return "pending";
+    return "synced";
+  }
+  function getItemSyncStatus(item) {
+    if (cloudState.storageError) return "Chưa lưu được trên máy";
+    const queued = [...pendingSync.values()].some(payload => payload.item?.id === item?.id);
+    return queued ? "Đã lưu trên máy · Chờ đồng bộ" : "Đã lưu trên máy · Đã đồng bộ";
+  }
+  function scheduleSyncRetry() {
+    if (retryTimer || !pendingSync.size || navigator.onLine === false) return;
+    retryTimer = setTimeout(() => { retryTimer = null; flushPendingSync(); }, retryDelay);
+    retryDelay = Math.min(retryDelay * 2, 60000);
+  }
+  function sendPendingItem(key) {
+    if (syncQueues.has(key)) return syncQueues.get(key);
+    const payload = pendingSync.get(key);
+    if (!payload) return Promise.resolve(true);
+    const request = Promise.resolve().then(async () => {
+      try {
+        if (navigator.onLine === false) throw new Error("Thiết bị đang ngoại tuyến");
+        const send = async () => {
+          mergePersistedWorkspace();
+          const receipt = syncReceipts.get(key);
+          const latest = pendingSync.get(key);
+          if (!latest) return false;
+          if (receipt && (receipt.queueId === payload.queueId || receipt.queuedAt > (payload.queuedAt || 0))) return false;
+          if (latest && latest.queueId !== payload.queueId && (latest.queuedAt || 0) > (payload.queuedAt || 0)) return false;
+          await cloudRequest(payload);
+          return true;
+        };
+        const sent = navigator.locks ? await navigator.locks.request(`itcn-sync:${key}`, send) : await send();
+        if (sent) syncReceipts.set(key, {queueId:payload.queueId, queuedAt:payload.queuedAt || 0});
+        if (pendingSync.get(key)?.queueId === payload.queueId) pendingSync.delete(key);
+        retryDelay = 5000;
+        save();
+        updateSync(cloudState.storageError ? "Chưa lưu được trên máy" : pendingSync.size ? "Còn thay đổi chờ đồng bộ" : "Đã đồng bộ");
+        return true;
+      } catch (error) {
+        updateSync(cloudState.storageError ? "Chưa lưu được trên máy" : "Đã lưu trên máy · Chờ đồng bộ");
+        console.warn("Đồng bộ sẽ được thử lại", error.message);
+        scheduleSyncRetry();
+        return false;
+      } finally {
+        syncQueues.delete(key);
+      }
+    });
+    syncQueues.set(key, request);
+    return request.then(succeeded => {
+      if (succeeded && pendingSync.has(key)) return sendPendingItem(key);
+      return succeeded;
+    });
+  }
+  function flushPendingSync() {
+    return Promise.all([...pendingSync.keys()].map(sendPendingItem));
   }
   function syncItem(action, item) {
-    if (!APPS_SCRIPT_URL || !item) return;
+    if (!item) return Promise.resolve(false);
     const payload = action === "upsertCategory" ? { action, name: item.name } : { action, item: JSON.parse(JSON.stringify(item)) };
+    payload.queueId = uid();
+    payload.queuedAt = Date.now();
     const key = `${action}:${item.id || item.name}`;
     pendingSync.set(key, payload);
-    updateSync("Đã lưu trên thiết bị · Đang đồng bộ");
-    const request = (syncQueues.get(key) || Promise.resolve()).catch(() => {}).then(() => cloudRequest(payload));
-    syncQueues.set(key, request);
-    request.then(() => { if (pendingSync.get(key) === payload) pendingSync.delete(key); updateSync(pendingSync.size ? "Còn thay đổi chờ đồng bộ" : "Đã đồng bộ"); }).catch((error) => { updateSync("Lỗi đồng bộ · Có thể thử lại"); console.error(error); toast(`Không thể đồng bộ Google Sheet: ${error.message}`, "error"); }).finally(() => { if (syncQueues.get(key) === request) syncQueues.delete(key); });
+    save();
+    updateSync(cloudState.storageError ? "Chưa lưu được trên máy" : "Đã lưu trên máy · Đang đồng bộ");
+    return sendPendingItem(key);
   }
   async function syncAllToCloud() {
     cloudState.syncing = true;
     cloudState.status = "Đang đồng bộ";
     try {
-      for (const name of state.categories) await cloudRequest({ action: "upsertCategory", name });
-      for (const item of state.cases) await cloudRequest({ action: "upsertCase", item });
-      for (const item of state.notes) await cloudRequest({ action: "upsertNote", item });
+      for (const name of state.categories) syncItem("upsertCategory", {name});
+      for (const item of state.cases) syncItem("upsertCase", item);
+      for (const item of state.notes) syncItem("upsertNote", item);
       if (state.customTemplates !== null || Object.keys(state.categoryIcons).length) saveConfiguration();
-      cloudState.status = "Đã đồng bộ";
+      await flushPendingSync();
+      if (pendingSync.size) throw new Error("Dữ liệu đã lưu trên máy và đang chờ đồng bộ");
+      updateSync("Đã đồng bộ");
     } finally {
       cloudState.syncing = false;
     }
@@ -234,35 +390,36 @@
     try {
       const result = await cloudRequest({ action: "bootstrap" });
       const remote = result?.data || {};
-      const hasRemoteData = Boolean(remote.cases?.length || remote.notes?.length || remote.categories?.length);
-      if (hasRemoteData) {
-        state.cases = Array.isArray(remote.cases) ? remote.cases.map(decodeExtendedItem).filter(item => item.kind !== "purged" && !state.purgedIds.has(item.id)) : [];
-        state.notes = Array.isArray(remote.notes) ? remote.notes.map(decodeExtendedItem).filter(item => item.kind !== "purged" && !state.purgedIds.has(item.id)) : [];
+      const mergeRemoteItems = (remoteItems, localItems, action) => {
+        const remoteEntries = (Array.isArray(remoteItems) ? remoteItems : []).map(decodeExtendedItem);
+        for (const item of remoteEntries) if (item.kind === "purged") state.purgedIds.add(item.id);
+        const merged = new Map(remoteEntries.map(item => [item.id, item]));
+        for (const item of localItems) {
+          const remoteItem = merged.get(item.id);
+          if (pendingSync.has(`${action}:${item.id}`) || !remoteItem || new Date(item.updatedAt || 0).getTime() > new Date(remoteItem.updatedAt || 0).getTime()) merged.set(item.id, item);
+        }
+        for (const payload of pendingSync.values()) if (payload.action === action && payload.item) merged.set(payload.item.id, payload.item);
+        return [...merged.values()].filter(item => item.kind !== "purged" && !state.purgedIds.has(item.id));
+      };
+      {
+        state.cases = mergeRemoteItems(remote.cases, state.cases, "upsertCase");
+        state.notes = mergeRemoteItems(remote.notes, state.notes, "upsertNote");
         const configuration = state.notes.find(item => item.id === "itcn-settings-v1")?.configuration;
         if (configuration) { state.categoryIcons = configuration.categoryIcons || {}; state.customTemplates = configuration.templates ?? null; }
         state.notes = state.notes.filter(item => item.id !== "itcn-settings-v1");
-        state.categories = configuration?.categories?.length ? configuration.categories : Array.isArray(remote.categories) ? remote.categories : [];
-        state.selectedId = state.cases.find((item) => !item.deleted)?.id || null;
-        state.noteSelectedId = state.notes.find((item) => !item.deleted)?.id || null;
-        save(); render();
-        updateSync("Đã tải từ Google Sheet");
-      } else {
-        state.cases = [];
-        state.notes = [];
-        state.categories = Array.isArray(remote.categories) ? remote.categories : [];
-        state.selectedId = null;
-        state.noteSelectedId = null;
-        state.categoryIcons = {};
-        state.customTemplates = null;
+        state.categories = [...new Set([...(configuration?.categories || remote.categories || []), ...state.categories, ...[...pendingSync.values()].filter(payload => payload.action === "upsertCategory").map(payload => payload.name)])];
+        if (!state.cases.some(item => item.id === state.selectedId && !item.deleted)) state.selectedId = state.cases.find(item => !item.deleted)?.id || null;
+        if (!state.notes.some(item => item.id === state.noteSelectedId && !item.deleted)) state.noteSelectedId = state.notes.find(item => !item.deleted)?.id || null;
+        captureFormDraft();
         save();
         render();
-        updateSync("Google Sheet chưa có dữ liệu");
-        toast("Google Sheet chưa có dữ liệu.");
+        updateSync(cloudState.storageError ? "Chưa lưu được trên máy" : pendingSync.size ? "Đã lưu trên máy · Chờ đồng bộ" : "Đã tải từ Google Sheet");
+        await flushPendingSync();
       }
     } catch (error) {
-      updateSync("Ngoại tuyến · Dữ liệu trên thiết bị");
-      console.error(error);
-      toast(`Không tải được dữ liệu Google Sheet: ${error.message}`, "error");
+      updateSync(cloudState.storageError ? "Chưa lưu được trên máy" : "Ngoại tuyến · Dữ liệu trên thiết bị");
+      console.warn("Chưa tải được Google Sheet", error.message);
+      scheduleSyncRetry();
     }
   }
   const activeCases = () => state.cases.filter((item) => !item.deleted);
@@ -307,14 +464,18 @@
     const deletedCount = state.cases.filter((item) => item.deleted).length + state.notes.filter((item) => item.deleted).length;
     return `<aside class="sidebar">
       <div class="brand"><span class="brand-mark">${icon("book", 21)}</span><div><strong>IT Case Notes</strong><small>Sổ tay xử lý sự cố IT</small></div></div>
-      <nav class="nav" aria-label="Điều hướng chính">
+      <nav class="nav ${state.moreOpen ? "more-open" : ""}" aria-label="Điều hướng chính">
         ${navButton("cases", "Tất cả case", "grid", activeCases().length)}
         ${navButton("notes", "Ghi chú", "book", state.notes.filter(item => !item.deleted && item.kind !== "knowledge" && item.kind !== "message").length)}
+        ${navButton("messages", "Lời nhắn", "book", state.notes.filter(item => !item.deleted && item.kind === "message").length)}
+        <div class="secondary-nav">
         ${navButton("knowledge", "Kiến thức", "book", state.notes.filter(item => !item.deleted && item.kind === "knowledge").length)}
         ${navButton("favorites", "Yêu thích", "star", favoriteCount())}
-        ${navButton("messages", "Lời nhắn", "book", state.notes.filter(item => !item.deleted && item.kind === "message").length)}
         ${navButton("categories", "Thiết lập", "folder", state.categories.length)}
         ${navButton("settings", "Cài đặt & Sao lưu", "settings", deletedCount ? `${deletedCount} đã xóa` : "")}
+        </div>
+        <button type="button" class="nav-button mobile-search" data-ui-action="open-search">${icon("search",17)}<span>Tìm kiếm</span></button>
+        <button type="button" class="nav-button mobile-more" data-ui-action="more" aria-expanded="${Boolean(state.moreOpen)}" aria-label="Thêm mục điều hướng">${icon("more",17)}<span>Thêm</span></button>
       </nav>
       <div class="sidebar-footer">Lưu cục bộ + Google Sheet<br />${cloudState.status} · ${activeCases().length} case đang hoạt động</div>
     </aside>`;
@@ -426,6 +587,180 @@
     </article>`;
   }
 
+  const revisionFields = {title:"Tiêu đề",category:"Danh mục",status:"Trạng thái",device:"Thiết bị",os:"Hệ điều hành",symptoms:"Triệu chứng",cause:"Nguyên nhân",resolution:"Các bước xử lý",commands:"Lệnh",result:"Kết quả",content:"Nội dung",noteName:"Tên ghi chú",tags:"Tag",referenceUrl:"Trang tham khảo",color:"Màu chủ đề",linkedIds:"Liên kết",messageGroup:"Nhóm lời nhắn"};
+  function revisionSnapshot(item = {}) {
+    return Object.fromEntries(Object.keys(revisionFields).map(key => {
+      const value = item[key];
+      if (key === "tags" || key === "linkedIds") return [key, Array.isArray(value) ? value.filter(entry => typeof entry === "string") : []];
+      return [key, typeof value === "string" ? value : ""];
+    }));
+  }
+  function normalizedRevisions(item) {
+    return (Array.isArray(item.revisions) ? item.revisions : [])
+      .filter(revision => revision && typeof revision.snapshot === "object" && revision.snapshot !== null)
+      .map(revision => ({...revision, snapshot:revisionSnapshot(revision.snapshot)}));
+  }
+  function revisionsBeforeEdit(item, changes) {
+    const before = revisionSnapshot(item);
+    const after = revisionSnapshot({...item, ...changes});
+    const revisions = normalizedRevisions(item);
+    if (JSON.stringify(before) === JSON.stringify(after)) return revisions;
+    return [{id:crypto.randomUUID(), savedAt:new Date().toISOString(), snapshot:before}, ...revisions].slice(0, 15);
+  }
+  function workflowItem(id) {
+    return [...state.cases, ...state.notes].find(item => item.id === id && !item.deleted && item.kind !== "message");
+  }
+  function persistWorkflowItem(item) {
+    item.updatedAt = new Date().toISOString();
+    save();
+    syncItem(state.cases.includes(item) ? "upsertCase" : "upsertNote", item);
+  }
+  function revisionDifferenceMarkup(item, revision) {
+    const current = revisionSnapshot(item);
+    const changed = Object.entries(revisionFields).filter(([key]) => JSON.stringify(revision.snapshot[key]) !== JSON.stringify(current[key]));
+    return changed.map(([key, label]) => {
+      const before = Array.isArray(revision.snapshot[key]) ? revision.snapshot[key].join(", ") : richTextToPlain(String(revision.snapshot[key] || ""));
+      const after = Array.isArray(item[key]) ? item[key].join(", ") : richTextToPlain(String(item[key] || ""));
+      return `<div class="revision-difference"><strong>${label}</strong><div><span>Bản đã lưu</span><p>${esc(before || "Trống")}</p></div><div><span>Hiện tại</span><p>${esc(after || "Trống")}</p></div></div>`;
+    }).join("") || '<p class="subtle">Nội dung phiên bản này giống bản hiện tại.</p>';
+  }
+  function decorateDetailWorkflows() {
+    const panel = document.querySelector("#case-detail-panel:not(.empty), #note-detail-panel:not(.empty)");
+    if (!panel) return;
+    const item = panel.id === "case-detail-panel" ? getCase() : getNote();
+    if (!item) return;
+    panel.querySelector(".detail-actions")?.insertAdjacentHTML("beforeend", `<button class="button small" data-export-guide="${esc(item.id)}">${icon("download",14)} Xuất hướng dẫn</button>`);
+    const steps = [...panel.querySelectorAll(".steps [data-step-key]")];
+    if (steps.length) {
+      const count = steps.filter(input => input.checked).length;
+      panel.querySelector(".resolution .section-heading")?.insertAdjacentHTML("beforeend", `<span class="step-progress" data-progress-count>${count}/${steps.length} bước</span>`);
+    }
+    const log = Array.isArray(item.workLog) ? item.workLog : [];
+    const revisions = normalizedRevisions(item);
+    panel.insertAdjacentHTML("beforeend", `<section class="workflow-panel"><details><summary>Nhật ký xử lý <span>${log.length} lần ghi nhận</span></summary><form class="work-log-form" data-work-log-form="${esc(item.id)}"><div class="field"><label for="work-log-note">Đã thử / Công việc thực hiện</label><textarea id="work-log-note" required maxlength="2000" rows="2" placeholder="Ví dụ: Cài lại driver từ hãng..."></textarea></div><div class="field"><label for="work-log-result">Kết quả</label><textarea id="work-log-result" maxlength="2000" rows="2" placeholder="Kết quả sau lần kiểm tra này..."></textarea></div><button class="button small primary" type="submit">Ghi nhật ký</button></form><ol class="work-log-list">${[...log].reverse().map(entry => `<li class="work-log-entry"><time datetime="${esc(entry.at)}">${formatDateTime(entry.at)}</time><p>${esc(entry.note)}</p>${entry.result ? `<p class="subtle">Kết quả · ${esc(entry.result)}</p>` : ""}</li>`).join("") || '<li class="subtle">Chưa có nhật ký xử lý.</li>'}</ol></details></section><section class="workflow-panel"><details><summary>Lịch sử chỉnh sửa <span>${revisions.length} phiên bản</span></summary><p class="field-help">Lưu tối đa 15 phiên bản nội dung. Khôi phục nội dung giữ các tệp đính kèm hiện tại.</p><div class="revision-list">${revisions.map(revision => `<details class="revision-preview"><summary>${formatDateTime(revision.savedAt)} · ${esc(revision.snapshot.title || item.title)}</summary>${revisionDifferenceMarkup(item, revision)}<button class="button small" data-restore-revision="${esc(revision.id)}" data-workflow-item="${esc(item.id)}">Khôi phục nội dung</button></details>`).join("") || '<p class="subtle">Phiên bản trước sẽ được lưu khi bạn chỉnh sửa nội dung.</p>'}</div></details></section><p class="item-sync-status" data-item-sync="${esc(item.id)}">${icon("check",14)} ${esc(getItemSyncStatus(item))}</p>`);
+  }
+  function closeGuideExport() {
+    document.getElementById("guide-export-modal")?.remove();
+  }
+  function openGuideExport(item) {
+    closeGuideExport();
+    const node = document.createElement("div");
+    node.id = "guide-export-modal";
+    node.className = "workflow-modal";
+    node.setAttribute("role", "dialog");
+    node.setAttribute("aria-modal", "true");
+    node.setAttribute("aria-labelledby", "guide-export-heading");
+    node.innerHTML = `<section class="workflow-dialog"><div class="workflow-dialog-heading"><h2 id="guide-export-heading">Xuất hướng dẫn</h2><button class="button small" data-close-guide aria-label="Đóng xuất hướng dẫn">×</button></div><p>${esc(item.title)}</p><form id="guide-export-form" data-guide-item="${esc(item.id)}"><fieldset class="guide-sections"><legend>Phần đưa vào hướng dẫn</legend>${[["content","Nội dung và các bước xử lý"],["commands","Lệnh CMD / PowerShell"],["attachments","Hình ảnh / Tệp đính kèm"],["workLog","Nhật ký xử lý"]].map(([value,label]) => `<label><input type="checkbox" name="guide-section" value="${value}" ${value !== "workLog" ? "checked" : ""} /> ${label}</label>`).join("")}</fieldset><div class="message-actions"><button class="button" type="submit" name="format" value="markdown">Tải Markdown</button><button class="button primary" type="submit" name="format" value="print">In / Lưu PDF</button></div></form></section>`;
+    document.body.append(node);
+    node.querySelector("[data-close-guide]").focus();
+  }
+  function guideContentSections(item) {
+    return [["Triệu chứng",item.symptoms],["Nguyên nhân",item.cause],["Các bước xử lý",item.resolution],["Nội dung",item.content],["Kết quả",item.result]].filter(([,value]) => richTextToPlain(value || "").trim());
+  }
+  function guideAttachments(item) {
+    return (item.attachments || []).map(file => {
+      const source = attachmentSource(file);
+      const isImage = Boolean(source) && (file.type?.startsWith("image/") || /\.(avif|gif|jpe?g|png|svg|webp)([?#].*)?$/i.test(source) || source.startsWith("data:image/"));
+      return {...file, source, isImage};
+    }).filter(file => safeReference(file.source) || /^data:(image\/(png|jpeg|gif|webp)|application\/pdf|text\/plain);base64,/i.test(file.source));
+  }
+  function guideMarkdown(item, sections) {
+    const plain = value => richTextToPlain(value || "");
+    const lines = [`# ${plain(item.title)}`, "", `${item.category || ""}${item.device ? ` · ${item.device}` : ""}${item.os ? ` · ${item.os}` : ""}`, `Cập nhật ${formatDateTime(item.updatedAt)}`, ""];
+    if (sections.has("content")) for (const [label,value] of guideContentSections(item)) lines.push(`## ${label}`, "", plain(value), "");
+    if (sections.has("commands") && item.commands) lines.push("## Lệnh CMD / PowerShell", "", "```text", item.commands, "```", "");
+    if (sections.has("attachments")) for (const file of guideAttachments(item)) lines.push(`${file.isImage ? "!" : ""}[${String(file.name || "Tệp đính kèm").replace(/[\[\]]/g, "")}](${file.source.replace(/\)/g, "%29")})`, "");
+    if (sections.has("workLog") && item.workLog?.length) {
+      lines.push("## Nhật ký xử lý", "");
+      for (const entry of item.workLog) lines.push(`### ${formatDateTime(entry.at)}`, "", entry.note, entry.result ? `Kết quả · ${entry.result}` : "", "");
+    }
+    const reference = safeReference(item.referenceUrl);
+    if (reference) lines.push("## Tham khảo", "", reference);
+    return lines.join("\n");
+  }
+  function printGuide(item, sections) {
+    const body = [`<h1>${esc(item.title)}</h1><p>${esc(item.category || "")}${item.device ? ` · ${esc(item.device)}` : ""}${item.os ? ` · ${esc(item.os)}` : ""}</p><p class="updated">Cập nhật ${formatDateTime(item.updatedAt)}</p>`];
+    if (sections.has("content")) for (const [label,value] of guideContentSections(item)) body.push(`<section><h2>${label}</h2>${richDisplay(value)}</section>`);
+    if (sections.has("commands") && item.commands) body.push(`<section><h2>Lệnh CMD / PowerShell</h2><pre>${esc(item.commands)}</pre></section>`);
+    if (sections.has("attachments")) body.push(...guideAttachments(item).map(file => file.isImage ? `<figure><img src="${esc(file.source)}" alt="${esc(file.name || "Ảnh đính kèm")}" /></figure>` : `<p><a href="${esc(file.source)}">${esc(file.name || "Tệp đính kèm")}</a></p>`));
+    if (sections.has("workLog") && item.workLog?.length) body.push(`<section><h2>Nhật ký xử lý</h2>${item.workLog.map(entry => `<h3>${formatDateTime(entry.at)}</h3><p>${esc(entry.note)}</p>${entry.result ? `<p>Kết quả · ${esc(entry.result)}</p>` : ""}`).join("")}</section>`);
+    const reference = safeReference(item.referenceUrl);
+    if (reference) body.push(`<section><h2>Tham khảo</h2><a href="${esc(reference)}">${esc(reference)}</a></section>`);
+    document.getElementById("guide-print-frame")?.remove();
+    const frame = document.createElement("iframe");
+    frame.id = "guide-print-frame";
+    frame.title = "Bản in hướng dẫn";
+    frame.style.cssText = "position:fixed;width:1px;height:1px;left:-10000px;border:0";
+    frame.onload = async () => {
+      const images = [...frame.contentDocument.images];
+      await Promise.all(images.map(image => image.complete ? Promise.resolve() : new Promise(resolve => { image.onload = resolve; image.onerror = resolve; setTimeout(resolve,5000); })));
+      frame.contentWindow.focus();
+      frame.contentWindow.print();
+    };
+    frame.srcdoc = `<!doctype html><html lang="vi"><head><meta charset="utf-8"><title>${esc(item.title)}</title><style>body{font:14px/1.6 Arial,sans-serif;color:#172b42;max-width:900px;margin:30px auto;padding:0 24px}h1{font-size:26px}h2{font-size:18px;margin-top:24px;border-bottom:1px solid #ddd}h3{font-size:14px}.updated{color:#536176;font-size:12px}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#f0f2f6;padding:14px;border:1px solid #ccd1dc}img{max-width:100%;max-height:700px}p{white-space:pre-wrap;overflow-wrap:anywhere}figure{margin:16px 0}a{color:#40329f}@page{margin:18mm}section{break-inside:avoid}</style></head><body>${body.join("")}</body></html>`;
+    document.body.append(frame);
+  }
+  document.addEventListener("change", event => {
+    const input = event.target.closest("[data-step-key]");
+    if (!input) return;
+    const item = getCase();
+    if (!item) return;
+    const panel = input.closest("#case-detail-panel");
+    if (!panel) return;
+    item.stepProgress = {...item.stepProgress, [input.dataset.stepKey]:input.checked};
+    persistWorkflowItem(item);
+    const steps = [...panel.querySelectorAll("[data-step-key]")];
+    const counter = panel.querySelector("[data-progress-count]");
+    if (counter) counter.textContent = `${steps.filter(step => step.checked).length}/${steps.length} bước`;
+  });
+  document.addEventListener("click", event => {
+    const exportButton = event.target.closest("[data-export-guide]");
+    if (exportButton) { const item = workflowItem(exportButton.dataset.exportGuide); if (item) openGuideExport(item); return; }
+    if (event.target.closest("[data-close-guide]") || event.target.id === "guide-export-modal") { closeGuideExport(); return; }
+    const restore = event.target.closest("[data-restore-revision]");
+    if (!restore) return;
+    const item = workflowItem(restore.dataset.workflowItem);
+    const revision = item ? normalizedRevisions(item).find(entry => entry.id === restore.dataset.restoreRevision) : null;
+    if (!revision || !confirm("Khôi phục nội dung phiên bản này? Nội dung hiện tại sẽ được lưu vào lịch sử.")) return;
+    const revisions = revisionsBeforeEdit(item, revision.snapshot);
+    const requestedLinks = Array.isArray(revision.snapshot.linkedIds) ? revision.snapshot.linkedIds : [];
+    Object.assign(item, revision.snapshot, {revisions,verifiedAt:null});
+    const relatedChanges = applyRelatedLinks(item, requestedLinks);
+    persistWorkflowItem(item);
+    syncRelatedChanges(relatedChanges.filter(entry => entry.id !== item.id));
+    render(); toast("Đã khôi phục nội dung phiên bản.");
+  });
+  document.addEventListener("submit", event => {
+    const logForm = event.target.closest("[data-work-log-form]");
+    if (logForm) {
+      event.preventDefault();
+      const item = workflowItem(logForm.dataset.workLogForm);
+      const note = logForm.querySelector("#work-log-note").value.trim();
+      const result = logForm.querySelector("#work-log-result").value.trim();
+      if (!item || !note) return;
+      item.workLog = [...(item.workLog || []), {id:crypto.randomUUID(),at:new Date().toISOString(),note,result}];
+      persistWorkflowItem(item); render();
+      document.querySelector(".work-log-form")?.closest("details")?.setAttribute("open", "");
+      toast("Đã ghi nhật ký xử lý."); return;
+    }
+    if (event.target.id !== "guide-export-form") return;
+    event.preventDefault();
+    const item = workflowItem(event.target.dataset.guideItem);
+    if (!item) return;
+    const sections = new Set([...event.target.querySelectorAll('[name="guide-section"]:checked')].map(input => input.value));
+    if (event.submitter?.value === "print") printGuide(item, sections);
+    else {
+      const blob = new Blob([guideMarkdown(item, sections)], {type:"text/markdown;charset=utf-8"});
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `${normalizeSearch(item.title).replace(/[^a-z0-9]+/g,"-").slice(0,80) || "huong-dan"}.md`;
+      link.click(); setTimeout(() => URL.revokeObjectURL(url),1000);
+    }
+    closeGuideExport();
+  });
+  document.addEventListener("keydown", event => { if (event.key === "Escape") closeGuideExport(); });
+
   function imageLightbox() {
     if (!state.lightbox) return "";
     return `<div class="image-lightbox" role="dialog" aria-modal="true" aria-label="Xem ảnh phóng to"><div class="image-lightbox-content"><button class="image-lightbox-close" type="button" data-action="close-image" aria-label="Đóng ảnh">×</button><img src="${esc(state.lightbox.src)}" alt="${esc(state.lightbox.alt)}" /></div></div>`;
@@ -489,16 +824,154 @@
     return `<div class="command-list"><div class="command-heading">CMD / PowerShell <button class="button small" data-copy-code="${esc(value)}">Sao chép tất cả</button></div>${value.split("\n").filter(line => line.trim()).map(line => `<div class="command-line"><code>${esc(line)}</code><button class="button small" data-copy-code="${esc(line)}" aria-label="Sao chép lệnh ${esc(line)}">Sao chép</button></div>`).join("")}</div>`;
   }
   function unifiedSearchPage() {
-    const cases = activeCases().filter(item => matches(item));
-    const notes = state.notes.filter(item => !item.deleted && item.kind !== "message" && matches(item));
-    const group = (title, items, kind) => `<section class="search-group"><h2>${title} (${items.length})</h2>${items.map(item => `<button class="search-hit" data-select-${kind}="${esc(item.id)}"><strong>${esc(item.title)}</strong><span>${esc(item.category)} · ${esc((richTextToPlain(item.symptoms) || richTextToPlain(item.content) || item.noteName || "").slice(0,180))}</span></button>`).join("") || '<p>Không có kết quả phù hợp.</p>'}</section>`;
-    return `<div class="page">${topHeading("Tìm kiếm chung", "Tra cứu case, ghi chú và lệnh; hỗ trợ từ khóa không dấu")}<label class="search-input"><input id="global-search" aria-label="Tìm kiếm chung" type="search" value="${esc(state.search)}" placeholder="Nhập lỗi, thiết bị, lệnh hoặc nội dung..." /></label>${group("Case", cases, "case")}${group("Ghi chú", notes, "note")}</div>`;
+    const filters = currentSearchFilters();
+    const kinds = {case:"Case", note:"Ghi chú", knowledge:"Kiến thức", message:"Lời nhắn"};
+    const entries = [
+      ...state.cases.map(item => ({item, type:"case"})),
+      ...state.notes.map(item => ({item, type:item.kind === "knowledge" ? "knowledge" : item.kind === "message" ? "message" : "note"}))
+    ].filter(({item, type}) => !item.deleted && matches(item)
+      && (filters.type === "all" || filters.type === type)
+      && (filters.category === "all" || filters.category === item.category)
+      && (filters.verified === "all" || (type === "case" && Boolean(item.verifiedAt) === (filters.verified === "yes"))));
+    const categories = [...new Set([...state.categories, filters.category].filter(name => name && name !== "all"))];
+    const groups = Object.entries(kinds).filter(([type]) => filters.type === "all" || filters.type === type).map(([type, label]) => {
+      const items = entries.filter(entry => entry.type === type);
+      if (!items.length) return "";
+      return `<section class="search-group" aria-label="${label}"><h2>${label} (${items.length})</h2>${items.map(({item}) => {
+        const action = type === "case" ? `data-select-case="${esc(item.id)}"` : type === "message" ? `data-search-message="${esc(item.id)}"` : `data-select-note="${esc(item.id)}"`;
+        return `<button class="search-hit" ${action}><strong>${highlightSearchText(item.title, state.search)}</strong><span>${esc(item.category || label)} · ${highlightSearchText(searchSnippet(item, state.search), state.search)}</span></button>`;
+      }).join("")}</section>`;
+    }).join("");
+    return `<div class="page unified-search-page"><h1>Tìm kiếm chung</h1><label class="search-input"><input id="global-search" aria-label="Tìm kiếm chung" type="search" value="${esc(state.search)}" placeholder="Tìm case, kiến thức, lời nhắn..." /></label><div class="search-filter-bar"><label>Loại nội dung<select class="select" data-search-filter="type"><option value="all">Tất cả nội dung</option>${Object.entries(kinds).map(([type,label]) => `<option value="${type}" ${filters.type === type ? "selected" : ""}>${label}</option>`).join("")}</select></label><label>Danh mục<select class="select" data-search-filter="category"><option value="all">Tất cả danh mục</option>${categories.map(name => `<option value="${esc(name)}" ${filters.category === name ? "selected" : ""}>${esc(name)}</option>`).join("")}</select></label><label>Kiểm chứng<select class="select" data-search-filter="verified"><option value="all">Tất cả</option><option value="yes" ${filters.verified === "yes" ? "selected" : ""}>Case đã kiểm chứng</option><option value="no" ${filters.verified === "no" ? "selected" : ""}>Case chưa kiểm chứng</option></select></label><button class="button" data-reset-search>Làm mới bộ lọc</button></div><form id="save-search-form" class="save-search-form"><label class="sr-only" for="saved-search-name">Tên bộ lọc</label><input class="input" id="saved-search-name" placeholder="Tên bộ lọc thường dùng" maxlength="60" required /><button class="button" type="submit">Lưu bộ lọc</button></form><div class="saved-searches">${readSavedSearches().map(filter => `<span class="saved-search"><button class="button small" data-apply-search="${esc(filter.id)}">${esc(filter.name)}</button><button class="button small" data-delete-search="${esc(filter.id)}" aria-label="Xóa bộ lọc ${esc(filter.name)}">×</button></span>`).join("")}</div><p class="search-count" role="status">${entries.length} kết quả</p>${groups || '<div class="panel empty"><p>Không có kết quả phù hợp. Thử từ khóa khác hoặc mở rộng bộ lọc.</p></div>'}</div>`;
   }
+
+  function currentSearchFilters() {
+    state.searchFilters ||= {type:"all", category:"all", verified:"all"};
+    return state.searchFilters;
+  }
+  function highlightSearchText(value = "", query = "") {
+    const source = String(value ?? "");
+    const search = normalizeSearch(String(query).trim());
+    if (!search) return esc(source);
+    let normalized = "";
+    const starts = [];
+    const ends = [];
+    let offset = 0;
+    for (const character of source) {
+      const folded = normalizeSearch(character);
+      normalized += folded;
+      for (let index = 0; index < folded.length; index++) {
+        starts.push(offset);
+        ends.push(offset + character.length);
+      }
+      if (!folded && ends.length) ends[ends.length - 1] = offset + character.length;
+      offset += character.length;
+    }
+    let output = "";
+    let sourceOffset = 0;
+    let match = normalized.indexOf(search);
+    while (match !== -1) {
+      const start = starts[match];
+      const end = ends[match + search.length - 1];
+      output += `${esc(source.slice(sourceOffset, start))}<mark>${esc(source.slice(start, end))}</mark>`;
+      sourceOffset = end;
+      match = normalized.indexOf(search, match + search.length);
+    }
+    return output + esc(source.slice(sourceOffset));
+  }
+  function searchSnippet(item, query) {
+    const fields = [item.symptoms, item.content, item.cause, item.resolution, item.commands, item.result, item.device, item.os, ...(item.tags || [])].map(value => richTextToPlain(value || "")).filter(Boolean);
+    const search = normalizeSearch(String(query).trim());
+    const text = fields.find(value => search && normalizeSearch(value).includes(search)) || fields[0] || item.noteName || "";
+    const position = search ? normalizeSearch(text).indexOf(search) : 0;
+    const start = Math.max(0, position - 50);
+    return `${start ? "…" : ""}${text.slice(start, start + 180)}${text.length > start + 180 ? "…" : ""}`;
+  }
+  function readSavedSearches() {
+    try {
+      const saved = JSON.parse(localStorage.getItem("itcn-search-filters-v1") || "[]");
+      return Array.isArray(saved) ? saved.filter(filter => filter && typeof filter.id === "string" && typeof filter.name === "string") : [];
+    } catch { return []; }
+  }
+  function writeSavedSearches(filters) {
+    try {
+      localStorage.setItem("itcn-search-filters-v1", JSON.stringify(filters));
+      return true;
+    } catch {
+      toast("Không lưu được bộ lọc trên trình duyệt. Kiểm tra dung lượng lưu trữ.", "error");
+      return false;
+    }
+  }
+  document.addEventListener("change", event => {
+    const field = event.target.dataset.searchFilter;
+    if (!field || !["type", "category", "verified"].includes(field)) return;
+    currentSearchFilters()[field] = event.target.value;
+    render();
+  });
+  document.addEventListener("submit", event => {
+    if (event.target.id !== "save-search-form") return;
+    event.preventDefault();
+    const name = document.getElementById("saved-search-name").value.trim();
+    if (!name) return;
+    const filters = readSavedSearches();
+    const current = {...currentSearchFilters(), query:state.search};
+    const existing = filters.find(filter => filter.name.toLocaleLowerCase("vi") === name.toLocaleLowerCase("vi"));
+    const next = {id:existing?.id || `search-${Date.now()}-${Math.random().toString(36).slice(2,7)}`, name, ...current};
+    if (writeSavedSearches([...filters.filter(filter => filter.id !== next.id), next])) {
+      render();
+      toast("Đã lưu bộ lọc trên trình duyệt.");
+    }
+  });
+  document.addEventListener("click", event => {
+    const reset = event.target.closest("[data-reset-search]");
+    if (reset) {
+      state.searchFilters = {type:"all", category:"all", verified:"all"};
+      state.search = "";
+      render();
+      focusSearch("global-search");
+      return;
+    }
+    const apply = event.target.closest("[data-apply-search]");
+    if (apply) {
+      const saved = readSavedSearches().find(filter => filter.id === apply.dataset.applySearch);
+      if (!saved) return;
+      state.searchFilters = {
+        type:["case", "note", "knowledge", "message"].includes(saved.type) ? saved.type : "all",
+        category:typeof saved.category === "string" ? saved.category : "all",
+        verified:["yes", "no"].includes(saved.verified) ? saved.verified : "all"
+      };
+      state.search = typeof saved.query === "string" ? saved.query : "";
+      render();
+      return;
+    }
+    const remove = event.target.closest("[data-delete-search]");
+    if (remove) {
+      if (writeSavedSearches(readSavedSearches().filter(filter => filter.id !== remove.dataset.deleteSearch))) render();
+      return;
+    }
+    const message = event.target.closest("[data-search-message]");
+    if (message) {
+      const item = state.notes.find(item => item.id === message.dataset.searchMessage && item.kind === "message" && !item.deleted);
+      if (!item) return;
+      state.view = "messages";
+      state.messagePopupId = item.id;
+      state.messageEditor = null;
+      render();
+    }
+  });
+  document.addEventListener("keydown", event => {
+    if (!(event.ctrlKey || event.metaKey) || event.key.toLowerCase() !== "k") return;
+    event.preventDefault();
+    if (typeof autoCaptureDraft === "function") autoCaptureDraft();
+    state.view = "search";
+    render();
+    focusSearch("global-search");
+  });
   function decodeExtendedItem(item) {
     const metadata = (item.attachments || []).find(file => file.type === "itcn-metadata");
-    if (metadata?.kind === "purged") return {id:item.id, kind:"purged", deleted:true};
+    if (metadata?.kind === "purged") return {id:item.id, kind:"purged", deleted:true, updatedAt:item.updatedAt};
     const isCase = Boolean(item.status || item.symptoms || item.resolution);
-    return {...item, ...(metadata ? {kind:metadata.kind, verifiedAt:isCase ? metadata.verifiedAt : null, linkedIds:metadata.linkedIds, referenceUrl:metadata.referenceUrl || "", color:safeTopicColor(metadata.color || item.color), tags:metadata.tags || item.tags || [], configuration:metadata.configuration} : {color:safeTopicColor(item.color), tags:item.tags || []}), attachments:(item.attachments || []).filter(file => file.type !== "itcn-metadata")};
+    return {...item, ...(metadata ? {kind:metadata.kind, verifiedAt:isCase ? metadata.verifiedAt : null, linkedIds:metadata.linkedIds, referenceUrl:metadata.referenceUrl || "", color:safeTopicColor(metadata.color || item.color), tags:metadata.tags || item.tags || [], configuration:metadata.configuration, stepProgress:metadata.stepProgress || {}, workLog:metadata.workLog || [], revisions:metadata.revisions || [], messageGroup:metadata.messageGroup || "", pinned:Boolean(metadata.pinned)} : {color:safeTopicColor(item.color), tags:item.tags || []}), attachments:(item.attachments || []).filter(file => file.type !== "itcn-metadata")};
   }
   const caseTemplates = {
     "Máy in": {symptoms:"Model máy in:\nKết nối USB / LAN:\nThông báo lỗi:", resolution:"Kiểm tra nguồn và kết nối máy in.\nKiểm tra hàng đợi và Print Spooler.\nKiểm tra driver đúng model.\nIn trang thử và xác nhận với người dùng."},
@@ -598,14 +1071,26 @@
     return `<section id="form-related-panel" class="related-panel form-related-panel"><div class="related-heading"><h3>Nội dung liên quan</h3><span class="subtle">${linked.length} topic đã chọn</span></div><p class="field-help">Nhập từ khóa để tìm và chọn Case, ghi chú hoặc kiến thức liên quan.</p><label class="search-input related-search-input">${icon("search", 16)}<input id="related-search" type="search" placeholder="Tìm theo tên, nội dung, danh mục hoặc tag..." aria-label="Tìm topic liên quan" /></label><div class="related-options">${options || '<p class="subtle">Chưa có topic khác để liên kết.</p>'}</div></section>`;
   }
   function render() {
+    captureFormDraft();
     if (state.view === "knowledge") { state.knowledgeMode = true; state.view = "notes"; }
     if (state.view === "note-detail") state.knowledgeMode = getNote()?.kind === "knowledge";
     document.documentElement.dataset.theme = state.theme;
     const page = state.view === "form" ? formPage() : state.view === "detail" ? caseDetailPage() : state.view === "note-form" ? noteFormPage() : state.view === "note-detail" ? noteDetailPage() : state.view === "notes" ? notesPage() : state.view === "favorites" ? favoritesPage() : state.view === "search" ? searchPage() : state.view === "categories" ? setupPage() : state.view === "settings" ? settingsPage() : casesPage();
-    document.querySelector("#app").innerHTML = `${renderSidebar()}<main class="main"><div class="utility-bar"><button class="button" data-view="search">${icon("search", 16)} Tìm case & ghi chú</button><div class="sync-status" role="status"><span class="sync-label">${esc(cloudState.status)}${cloudState.lastSync ? ` · ${cloudState.lastSync.toLocaleTimeString("vi-VN")}` : ""}</span><button class="button small" data-action="retry-sync">Thử lại</button></div></div>${state.view === "search" ? unifiedSearchPage() : page}</main>${imageLightbox()}${cloudinaryPopup()}`;
+    document.querySelector("#app").innerHTML = `${renderSidebar()}<main class="main">${renderWorkspaceHeader()}${renderResumeWork()}${state.view === "search" ? unifiedSearchPage() : page}</main>${imageLightbox()}${cloudinaryPopup()}${quickCaptureMarkup()}`;
     document.querySelectorAll(".code-block").forEach(node => { const value = node.querySelector("[data-copy-code]")?.dataset.copyCode; if (value) node.outerHTML = commandPanel(value); });
     document.querySelectorAll('#note-detail-panel .detail-actions [data-action="toggle-note-favorite"]').forEach(node => node.remove());
-    document.querySelectorAll(".steps li").forEach(node => { const rawText = node.textContent; const text = rawText.replace(/^\s*\d+[.)\s-]+/, ""); const content = text === rawText ? node.innerHTML : esc(text); node.innerHTML = `<label><input type="checkbox" /> <span>${content}</span></label>`; });
+    const stepOccurrences = new Map();
+    document.querySelectorAll(".steps li").forEach(node => {
+      const rawText = node.textContent;
+      const text = rawText.replace(/^\s*\d+[.)\s-]+/, "");
+      const content = text === rawText ? node.innerHTML : esc(text);
+      const occurrence = stepOccurrences.get(text.trim()) || 0;
+      stepOccurrences.set(text.trim(), occurrence + 1);
+      const key = JSON.stringify([text.trim(), occurrence]);
+      const progress = getCase()?.stepProgress || {};
+      const checked = Object.hasOwn(progress, key) ? progress[key] === true : occurrence === 0 && progress[text.trim()] === true;
+      node.innerHTML = `<label><input type="checkbox" data-step-key="${esc(key)}" ${checked ? "checked" : ""} /> <span>${content}</span></label>`;
+    });
     decorateWorkspace();
     decorateNewFeatures();
     decorateFormRelatedEditor();
@@ -615,27 +1100,120 @@
     decorateCloudinaryButtons();
     restoreFormDraft();
     decorateCompactLayout();
+    decorateWorkspaceUi();
+    restoreFormDraft();
+    decorateDetailWorkflows();
     if (state.editor) document.querySelector('main').insertAdjacentHTML('beforeend', settingsEditor());
   }
   function messagesPage() {
-    const items = state.notes.filter(item => item.kind === "message" && !item.deleted);
+    const all = state.notes.filter(item => item.kind === "message" && !item.deleted);
+    const query = normalizeSearch(state.messageSearch || "").trim();
+    const items = all.filter(item => (!state.messageGroupFilter || item.messageGroup === state.messageGroupFilter) && (!query || normalizeSearch(`${item.title} ${richTextToPlain(item.content)} ${item.messageGroup || ""}`).includes(query)));
+    items.sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)) || new Date(b.updatedAt) - new Date(a.updatedAt));
+    const groups = [...new Set(all.map(item => item.messageGroup).filter(Boolean))].sort((a, b) => a.localeCompare(b, "vi"));
     const editing = state.messageEditor;
-    const popup = items.find(item => item.id === state.messagePopupId);
-    return `<section class="messages-page" aria-label="Lời nhắn"><div class="messages-toolbar"><span>${items.length} sổ note</span><button class="button primary" data-message-action="new">${icon("plus",16)} Thêm sổ note</button></div>${editing ? `<form id="message-form" class="panel message-form"><div class="field"><label for="message-title">Tiêu đề *</label><input class="input" id="message-title" required maxlength="200" value="${esc(editing.title)}" /></div><div class="field message-content-field">${richEditor("message-content", "Nội dung lời nhắn (không bắt buộc)", editing.content, "Nhập nội dung lời nhắn...")}</div><div class="message-actions"><button class="button" type="button" data-message-action="cancel">Hủy</button><button class="button primary" type="submit">Lưu sổ note</button></div></form>` : ""}<div class="notebook-grid">${items.map(item => `<article class="notebook"><button class="notebook-cover" data-message-action="open" data-message-id="${esc(item.id)}"><span class="notebook-label">LỜI NHẮN</span><strong>${esc(item.title)}</strong>${item.content ? `<span class="notebook-excerpt">${esc(richTextToPlain(item.content))}</span>` : ""}<small>${formatDate(item.updatedAt)}</small></button><div class="message-actions"><button class="button small" data-message-action="edit" data-message-id="${esc(item.id)}">${icon("edit",14)} Sửa</button><button class="button small" data-message-action="copy" data-message-id="${esc(item.id)}">${icon("copy",14)} Sao chép</button><button class="button small danger" data-message-action="delete" data-message-id="${esc(item.id)}">${icon("trash",14)} Xóa</button></div></article>`).join("") || '<div class="empty"><p>Chưa có lời nhắn. Tạo sổ note đầu tiên để ghi nhớ nhanh.</p></div>'}</div>${popup ? `<div class="message-modal" role="dialog" aria-modal="true" aria-labelledby="message-modal-title"><div class="message-dialog" role="document"><button type="button" class="message-modal-close" aria-label="Đóng lời nhắn" data-message-popup-close>×</button><p class="notebook-label">LỜI NHẮN</p><h2 id="message-modal-title">${esc(popup.title)}</h2><div class="message-modal-content">${popup.content ? richDisplay(popup.content) : '<p class="subtle">Lời nhắn này chưa có nội dung.</p>'}</div><small class="message-modal-date">Cập nhật ${formatDateTime(popup.updatedAt)}</small></div></div>` : ""}</section>`;
+    const popup = all.find(item => item.id === state.messagePopupId);
+    const copyItem = all.find(item => item.id === state.messageCopyId);
+    return `<section class="messages-page" aria-label="Lời nhắn">
+      <div class="messages-toolbar"><span>${items.length}${items.length !== all.length ? ` / ${all.length}` : ""} sổ note</span><button class="button primary" data-message-action="new">${icon("plus",16)} Thêm sổ note</button></div>
+      <div class="message-filters">
+        <label class="search-input">${icon("search",16)}<input id="message-search" type="search" aria-label="Tìm lời nhắn" placeholder="Tìm tiêu đề, nội dung lời nhắn..." value="${esc(state.messageSearch || "")}" /></label>
+        <select id="message-group-filter" class="select" aria-label="Lọc nhóm lời nhắn"><option value="">Tất cả nhóm</option>${groups.map(group => `<option value="${esc(group)}" ${state.messageGroupFilter === group ? "selected" : ""}>${esc(group)}</option>`).join("")}</select>
+        <div class="message-layout" role="group" aria-label="Cách hiển thị lời nhắn"><button class="button small" data-message-layout="cards" aria-pressed="${state.messageLayout !== "list"}">${icon("grid",15)} Thẻ</button><button class="button small" data-message-layout="list" aria-pressed="${state.messageLayout === "list"}">${icon("book",15)} Danh sách</button></div>
+      </div>
+      ${editing ? `<form id="message-form" class="panel message-form">
+        <div class="field"><label for="message-title">Tiêu đề *</label><input class="input" id="message-title" required maxlength="200" value="${esc(editing.title)}" /></div>
+        <div class="field"><label for="message-group">Nhóm lời nhắn</label><input id="message-group" list="message-groups" maxlength="80" placeholder="Ví dụ: Bảo trì, Tiếp nhận hỗ trợ" value="${esc(editing.messageGroup || "")}" /><datalist id="message-groups">${groups.map(group => `<option value="${esc(group)}"></option>`).join("")}</datalist></div>
+        <div class="field message-content-field">${richEditor("message-content", "Nội dung lời nhắn (không bắt buộc)", editing.content, "Nhập nội dung lời nhắn...")}<p class="field-help">Dùng {Tên người nhận}, {Thiết bị}, {Thời gian} hoặc {Tên trường} để điền nhanh trước khi sao chép.</p></div>
+        <div class="message-actions"><button class="button" type="button" data-message-action="cancel">Hủy</button><button class="button primary" type="submit">Lưu sổ note</button></div>
+      </form>` : ""}
+      <div class="notebook-grid ${state.messageLayout === "list" ? "notebook-list" : ""}">${items.map(item => `<article class="notebook">
+        <button class="notebook-pin button small ${item.pinned ? "is-pinned" : ""}" data-message-action="pin" data-message-id="${esc(item.id)}" aria-label="${item.pinned ? "Bỏ ghim" : "Ghim"} ${esc(item.title)}" aria-pressed="${Boolean(item.pinned)}" title="${item.pinned ? "Bỏ ghim" : "Ghim lên đầu"}">${icon("star",15)}</button>
+        <button class="notebook-cover" data-message-action="open" data-message-id="${esc(item.id)}" title="${esc(item.title)}"><span class="notebook-label">${esc(item.messageGroup || "LỜI NHẮN")}</span><strong>${esc(item.title)}</strong>${item.content ? `<span class="notebook-excerpt">${esc(richTextToPlain(item.content))}</span>` : ""}<small>${formatDate(item.updatedAt)} · <span data-item-sync="${esc(item.id)}">${esc(getItemSyncStatus(item))}</span></small></button>
+        <div class="message-actions"><button class="button small" data-message-action="edit" data-message-id="${esc(item.id)}">${icon("edit",14)} Sửa</button><button class="button small" data-message-action="copy" data-message-id="${esc(item.id)}">${icon("copy",14)} Sao chép</button><button class="button small danger" data-message-action="delete" data-message-id="${esc(item.id)}">${icon("trash",14)} Xóa</button></div>
+      </article>`).join("") || `<div class="empty"><p>${all.length ? "Không tìm thấy lời nhắn phù hợp. Thử từ khóa hoặc nhóm khác." : "Chưa có lời nhắn. Tạo sổ note đầu tiên để ghi nhớ nhanh."}</p></div>`}</div>
+      ${popup ? `<div class="message-modal" role="dialog" aria-modal="true" aria-labelledby="message-modal-title"><div class="message-dialog" role="document"><button type="button" class="message-modal-close" aria-label="Đóng lời nhắn" data-message-popup-close>×</button><p class="notebook-label">${esc(popup.messageGroup || "LỜI NHẮN")}</p><h2 id="message-modal-title">${esc(popup.title)}</h2><div class="message-modal-content">${popup.content ? richDisplay(popup.content) : '<p class="subtle">Lời nhắn này chưa có nội dung.</p>'}</div><small class="message-modal-date">Cập nhật ${formatDateTime(popup.updatedAt)}</small></div></div>` : ""}
+      ${copyItem ? messageTemplateDialog(copyItem) : ""}
+    </section>`;
   }
-  async function copyMessageContent(item) {
+  function messageVariableNames(content) {
+    return [...new Set([...richTextToPlain(content || "").matchAll(/\{([^{}\n]{1,80})\}/g)].map(match => match[1]))];
+  }
+  function messageVariableValue(name) {
+    return Object.hasOwn(state.messageVariables, name) ? String(state.messageVariables[name]) : "";
+  }
+  function filledMessageContent(item) {
+    return richTextToPlain(item.content || "").replace(/\{([^{}\n]{1,80})\}/g, (placeholder, name) => messageVariableValue(name).trim() || placeholder);
+  }
+  function messageTemplateDialog(item) {
+    return `<div class="message-modal message-template-modal" role="dialog" aria-modal="true" aria-labelledby="message-template-title" data-message-template-backdrop>
+      <form id="message-template-form" class="message-dialog">
+        <button type="button" class="message-modal-close" data-message-template-close aria-label="Đóng mẫu lời nhắn">×</button>
+        <h2 id="message-template-title">Điền mẫu lời nhắn</h2><p>${esc(item.title)}</p>
+        <div class="message-variable-fields">${messageVariableNames(item.content).map((name, index) => `<div class="field"><label for="message-variable-${index}">${esc(name)}</label><input id="message-variable-${index}" data-message-variable="${esc(name)}" value="${esc(messageVariableValue(name))}" required maxlength="500" /></div>`).join("")}</div>
+        <h3>Xem trước nội dung</h3><pre class="message-template-preview">${esc(filledMessageContent(item))}</pre>
+        <div class="message-actions"><button type="button" class="button" data-message-template-close>Hủy</button><button type="submit" class="button primary">${icon("copy",15)} Sao chép nội dung</button></div>
+      </form>
+    </div>`;
+  }
+  async function copyMessageContent(item, fillVariables = false) {
     const content = richTextToPlain(item?.content || "");
     if (!content) { toast("Lời nhắn chưa có nội dung.", "error"); return; }
+    if (messageVariableNames(item.content).length && !fillVariables) {
+      if (document.getElementById("message-form")) autoCaptureDraft();
+      state.messageCopyId = item.id; state.messageVariables = {}; render();
+      document.querySelector("[data-message-variable]")?.focus(); return;
+    }
+    const text = fillVariables ? filledMessageContent(item) : content;
     try {
-      if (navigator.clipboard?.writeText) await navigator.clipboard.writeText(content);
+      if (navigator.clipboard?.writeText) await navigator.clipboard.writeText(text);
       else {
         const helper = document.createElement("textarea");
-        helper.value = content; helper.setAttribute("readonly", ""); helper.style.position = "fixed"; helper.style.opacity = "0";
-        document.body.appendChild(helper); helper.select(); document.execCommand("copy"); helper.remove();
+        helper.value = text; helper.setAttribute("readonly", ""); helper.style.position = "fixed"; helper.style.opacity = "0";
+        document.body.appendChild(helper); helper.select();
+        const copied = document.execCommand("copy"); helper.remove();
+        if (!copied) throw new Error("Không thể truy cập bảng nhớ tạm");
       }
+      if (fillVariables) { state.messageCopyId = null; render(); }
       toast("Đã sao chép nội dung lời nhắn.");
     } catch { toast("Không thể sao chép nội dung lời nhắn.", "error"); }
   }
+  document.addEventListener("input", event => {
+    if (event.target.id === "message-search") {
+      if (document.getElementById("message-form")) autoCaptureDraft();
+      state.messageSearch = event.target.value; render();
+      const search = document.getElementById("message-search"); search?.focus(); search?.setSelectionRange(search.value.length, search.value.length);
+    }
+    if (event.target.matches("[data-message-variable]")) {
+      state.messageVariables = {...state.messageVariables, [event.target.dataset.messageVariable]:event.target.value};
+      const item = state.notes.find(entry => entry.id === state.messageCopyId);
+      if (item) document.querySelector(".message-template-preview").textContent = filledMessageContent(item);
+    }
+  });
+  document.addEventListener("change", event => {
+    if (event.target.id !== "message-group-filter") return;
+    if (document.getElementById("message-form")) autoCaptureDraft();
+    state.messageGroupFilter = event.target.value; render();
+  });
+  document.addEventListener("click", event => {
+    const layout = event.target.closest("[data-message-layout]");
+    if (layout) {
+      if (document.getElementById("message-form")) autoCaptureDraft();
+      state.messageLayout = layout.dataset.messageLayout; save(); render();
+    }
+    if (event.target.closest("[data-message-template-close]") || event.target.matches("[data-message-template-backdrop]")) { state.messageCopyId = null; render(); }
+  });
+  document.addEventListener("keydown", event => {
+    if (event.key === "Escape" && state.messageCopyId) { state.messageCopyId = null; render(); }
+  });
+  document.addEventListener("submit", event => {
+    if (event.target.id !== "message-template-form") return;
+    event.preventDefault();
+    const item = state.notes.find(entry => entry.id === state.messageCopyId);
+    if (!item) return;
+    if (messageVariableNames(item.content).some(name => !messageVariableValue(name).trim())) { toast("Vui lòng điền đầy đủ các trường của mẫu.", "error"); return; }
+    copyMessageContent(item, true);
+  });
   function decorateCompactLayout() {
     state.reviewObserver?.disconnect();
     if (state.view === "messages") document.querySelector("main .page").outerHTML = messagesPage();
@@ -644,9 +1222,7 @@
       const actions = heading.querySelector(".heading-actions");
       if (actions?.children.length) {
         actions.classList.add("compact-page-actions");
-        const detail = document.querySelector("#case-detail-panel, #note-detail-panel");
-        if (detail) { detail.classList.remove("empty"); detail.prepend(actions); }
-        else heading.after(actions);
+        document.querySelector(".utility-actions").append(actions);
       }
       heading.remove();
     }
@@ -682,6 +1258,117 @@
       if (add) { const copy = add.cloneNode(true); copy.classList.add("collapsed-add"); grid.querySelector(".list-panel").prepend(copy); }
     }
   }
+  function renderWorkspaceHeader() {
+    const search = state.view === "search"
+      ? `<span class="workspace-search-title">${icon("search",18)} Tìm kiếm chung <kbd>Ctrl K</kbd></span>`
+      : `<label class="workspace-search">${icon("search",18)}<input id="workspace-search" type="search" aria-label="Tìm toàn bộ nội dung" placeholder="Tìm case, kiến thức, lời nhắn..." /><kbd>Ctrl K</kbd></label>`;
+    return `<header class="utility-bar workspace-header">${search}<div class="utility-actions"><div class="sync-status" role="status" data-state="${getSyncState()}"><span class="sync-label">${esc(cloudState.status)}</span><button type="button" class="button small" data-action="retry-sync" aria-label="Thử đồng bộ lại">${icon("refresh",14)}</button></div><button type="button" class="button" data-ui-action="quick-case">${icon("plus",15)} Ghi nhanh</button></div></header>`;
+  }
+
+  function renderResumeWork() {
+    if (!["cases","notes","favorites"].includes(state.view)) return "";
+    const drafts = getDrafts();
+    const draftCard = draft => `<article class="resume-card"><span class="resume-icon">${icon("edit",20)}</span><div><small>Bản nháp</small><strong>${esc(draft.title || "Nội dung chưa đặt tên")}</strong><span class="subtle">${formatDateTime(draft.updatedAt)}</span></div><button type="button" class="button small" data-ui-action="resume-draft" data-draft-id="${esc(draft.id)}">Tiếp tục</button><button type="button" class="icon-button" data-ui-action="discard-draft" data-draft-id="${esc(draft.id)}" aria-label="Xóa bản nháp ${esc(draft.title || "chưa đặt tên")}">${icon("trash",14)}</button></article>`;
+    const pending = activeCases().find(item => item.status === "Đang xác minh");
+    const pendingCard = pending ? `<article class="resume-card"><span class="resume-icon">${icon("refresh",20)}</span><div><small>Đang xác minh</small><strong>${esc(pending.title)}</strong></div><button type="button" class="button small" data-open-related="${esc(pending.id)}">Mở case</button></article>` : "";
+    if (!drafts.length && !pending) return "";
+    return `<section class="resume-work" aria-label="Tiếp tục công việc">${drafts.slice(0,1).map(draftCard).join("")}${pendingCard}${drafts.length > 1 ? `<details class="remaining-drafts"><summary>${drafts.length - 1} bản nháp khác</summary>${drafts.slice(1).map(draftCard).join("")}</details>` : ""}</section>`;
+  }
+
+  function quickCaptureMarkup() {
+    if (!state.quickCapture) return "";
+    return `<div class="quick-modal" role="dialog" aria-modal="true" aria-labelledby="quick-case-title"><section class="quick-dialog"><div class="dialog-heading"><h2 id="quick-case-title">Ghi nhanh sự cố</h2><button type="button" class="icon-button" data-ui-action="close-quick" aria-label="Đóng ghi nhanh">×</button></div><form id="quick-case-form"><div class="field"><label for="quick-title">Tiêu đề *</label><input id="quick-title" required maxlength="200" placeholder="Ví dụ: Outlook không gửi được email" /></div><div class="field"><label for="quick-category">Danh mục</label><select id="quick-category" class="select">${[...new Set([...state.categories,"Khác"])].map(name => `<option>${esc(name)}</option>`).join("")}</select></div><div class="field"><label for="quick-description">Mô tả sự cố</label><textarea id="quick-description" rows="4" placeholder="Ghi lại triệu chứng và những gì đã thử..."></textarea></div><div class="quick-attachments"><label class="button small" for="quick-attachment-input">${icon("image",15)} Đính kèm ảnh</label><input type="file" id="quick-attachment-input" accept="image/*" multiple class="sr-only" /><small>Dán ảnh chụp màn hình bằng Ctrl + V.</small>${attachmentsMarkup(state.pendingAttachments || [],"attachments",true)}</div><div class="draft-save-status" role="status">Bản nháp được lưu trên máy khi nhập.</div><div class="form-footer"><button type="button" class="button" data-ui-action="close-quick">Để sau</button><button type="submit" class="button primary">Lưu case</button></div></form></section></div>`;
+  }
+
+  function decorateWorkspaceUi() {
+    const compact = state.listDensity === "compact";
+    document.querySelectorAll(".list-panel").forEach(panel => {
+      panel.classList.toggle("is-compact",compact);
+      const results = panel.querySelector(".result-count");
+      if (results) results.insertAdjacentHTML("beforeend", `<button type="button" class="button small density-toggle" data-ui-action="density" aria-pressed="${compact}">${compact ? "Xem thoáng" : "Danh sách gọn"}</button>`);
+      const filters = panel.querySelector(".filters");
+      if (filters) {
+        filters.classList.toggle("filters-open",Boolean(state.filtersOpen));
+        filters.id = panel.classList.contains("note-list-panel") ? "note-filters" : "case-filters";
+        filters.insertAdjacentHTML("beforebegin",`<button type="button" class="button small mobile-filter-toggle" data-ui-action="filters" aria-controls="${filters.id}" aria-expanded="${Boolean(state.filtersOpen)}">${icon("settings",14)} Bộ lọc</button>`);
+      }
+    });
+    document.querySelectorAll(".case-card-title > span:not(.star):not(.verified-badge)").forEach(title => title.title = title.textContent);
+  }
+
+  document.addEventListener("click", event => {
+    const button = event.target.closest("[data-ui-action]");
+    if (!button) return;
+    const action = button.dataset.uiAction;
+    if (action === "more") { state.moreOpen = !state.moreOpen; render(); }
+    if (action === "open-search") { state.view = "search"; state.moreOpen = false; render(); focusSearch("global-search"); }
+    if (action === "density") { state.listDensity = state.listDensity === "compact" ? "comfortable" : "compact"; save(); render(); }
+    if (action === "filters") { state.filtersOpen = !state.filtersOpen; render(); }
+    if (action === "resume-draft") resumeDraft(button.dataset.draftId);
+    if (action === "discard-draft" && confirm("Xóa bản nháp này?")) { discardDraft(button.dataset.draftId); render(); }
+    if (action === "quick-case") {
+      autoCaptureDraft();
+      state.activeDraftId = null;
+      state.view = "cases";
+      state.messageEditor = null;
+      state.editingId = null;
+      state.noteEditingId = null;
+      state.quickCapture = {};
+      state.pendingAttachments = [];
+      state.pendingAttachmentsReady = true;
+      state.formDraft = null;
+      render();
+      document.getElementById("quick-title")?.focus();
+    }
+    if (action === "close-quick") { autoCaptureDraft(); state.quickCapture = null; state.formDraft = null; render(); }
+  });
+  document.addEventListener("click", event => {
+    if (event.target.closest("[data-view]")) state.moreOpen = false;
+  },true);
+  document.addEventListener("input", event => {
+    if (event.target.id !== "workspace-search") return;
+    state.search = event.target.value;
+    state.view = "search";
+    render();
+    focusSearch("global-search");
+  });
+  document.addEventListener("submit", event => {
+    if (event.target.id !== "quick-case-form") return;
+    event.preventDefault();
+    const title = document.getElementById("quick-title").value.trim();
+    if (!title) return;
+    const now = new Date().toISOString();
+    const item = {id:uid(),title,category:document.getElementById("quick-category").value,status:"Đang xác minh",symptoms:document.getElementById("quick-description").value.trim(),cause:"",resolution:"",commands:"",result:"",device:"",os:"",tags:[],favorite:false,deleted:false,attachments:[...(state.pendingAttachments || [])],createdAt:now,updatedAt:now};
+    state.cases.unshift(item);
+    state.selectedId = item.id;
+    if (!state.categories.includes(item.category)) {
+      state.categories.push(item.category);
+      syncItem("upsertCategory",{name:item.category});
+    }
+    if (save()) clearActiveDraft();
+    state.quickCapture = null;
+    state.pendingAttachments = [];
+    state.pendingAttachmentsReady = false;
+    state.view = "cases";
+    save();
+    syncItem("upsertCase",item);
+    render();
+    toast("Đã lưu case. Bạn có thể hoàn thiện cách xử lý sau.");
+  });
+  document.addEventListener("change", event => {
+    if (event.target.id === "quick-attachment-input") readAttachments(event.target.files);
+  });
+  document.addEventListener("paste", event => {
+    if (!event.target.closest("#case-form,#note-form,#quick-case-form")) return;
+    const images = [...(event.clipboardData?.items || [])].filter(item => item.kind === "file" && item.type.startsWith("image/")).map(item => item.getAsFile()).filter(Boolean);
+    if (images.length) { event.preventDefault(); readAttachments(images); }
+  });
+  document.addEventListener("keydown", event => {
+    if (event.key !== "Escape") return;
+    if (state.quickCapture) { autoCaptureDraft(); state.quickCapture = null; state.formDraft = null; render(); }
+    else if (state.moreOpen) { state.moreOpen = false; render(); }
+  });
+
   function decorateWorkspace() {
     if (state.knowledgeMode && ["notes","note-form","note-detail"].includes(state.view)) {
       document.querySelectorAll('.nav-button').forEach(node => node.classList.toggle("active", node.dataset.view === "knowledge"));
@@ -737,13 +1424,16 @@
     let savedItem; let relationChanges = [];
     if (state.editingId) {
       const index = state.cases.findIndex((item) => item.id === state.editingId);
-      state.cases[index] = { ...state.cases[index], ...data, attachments: data.attachmentsTouched ? data.attachments : state.cases[index].attachments || [], updatedAt: now };
+      const previous = state.cases[index];
+      const revisions = revisionsBeforeEdit(previous, data);
+      state.cases[index] = { ...previous, ...data, revisions, verifiedAt: null, attachments: data.attachmentsTouched ? data.attachments : previous.attachments || [], updatedAt: now };
       savedItem = state.cases[index]; relationChanges = applyRelatedLinks(savedItem, data.linkedIds);
       state.selectedId = state.editingId; toast("Đã lưu thay đổi cho case.");
     } else {
       const item = { ...data, id: uid(), favorite: false, deleted: false, createdAt: now, updatedAt: now, attachments: data.attachments || [] };
       state.cases.unshift(item); savedItem = item; relationChanges = applyRelatedLinks(item, data.linkedIds); state.selectedId = item.id; toast("Đã thêm case mới.");
     }
+    if (save()) clearActiveDraft();
     state.pendingAttachments = []; state.pendingAttachmentsReady = false; state.editingId = null; state.view = "cases"; save(); render();
     syncRelatedChanges(relationChanges);
     if (!relationChanges.includes(savedItem)) syncItem("upsertCase", savedItem);
@@ -752,12 +1442,128 @@
     const field = (id) => formFieldValue(id);
     return { title: field("note-title"), category: field("note-category"), noteName: field("note-name"), content: field("note-content"), commands: field("note-commands"), result: field("note-result"), referenceUrl: field("reference-url"), color: safeTopicColor(document.getElementById("topic-color")?.value), tags: [...document.querySelectorAll("#note-tag-editor .tag")].map((node) => node.textContent.replace("×", "").trim()), linkedIds: readRelatedSelection(), attachments: state.pendingAttachmentsReady ? state.pendingAttachments : formExistingAttachments(), attachmentsTouched: state.pendingAttachmentsReady };
   }
-  function captureFormDraft() {
-    const ids = ["title", "category", "status", "device", "os", "symptoms", "cause", "resolution", "commands", "result", "reference-url", "topic-color", "note-title", "note-category", "note-name", "note-content", "note-commands", "note-result"];
-    state.formDraft = {values:Object.fromEntries(ids.map(id => [id, formFieldValue(id)]).filter(([, value]) => value !== "")), tags:[...document.querySelectorAll("#tag-editor .tag, #note-tag-editor .tag")].map(node => node.textContent.replace("×", "").trim()), relatedIds:readRelatedSelection()};
+  function getDrafts() {
+    const drafts = readStoredValue(DRAFTS_KEY, []);
+    return (Array.isArray(drafts) ? drafts : []).filter(draft => draft && typeof draft.id === "string" && draft.values).sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)));
   }
-  function restoreFormDraft() {
+  function currentDraftForm() {
+    return document.querySelector("#quick-case-form") || document.querySelector("#message-form") || document.querySelector("#case-form, #note-form");
+  }
+  function draftType(form) {
+    if (form.id === "quick-case-form") return "quick";
+    if (form.id === "message-form") return "message";
+    if (form.id === "note-form") return state.knowledgeMode ? "knowledge" : "note";
+    return "case";
+  }
+  function autoCaptureDraft() {
+    const form = currentDraftForm();
+    if (!form || form.dataset.draftCleared === "true") return null;
+    const type = form.dataset.draftType || draftType(form);
+    const values = {};
+    form.querySelectorAll("input[id]:not([type=file]):not([type=checkbox]):not([type=radio]), textarea[id], select[id], [contenteditable=true][id]").forEach(field => { values[field.id] = formFieldValue(field.id); });
+    const textIds = ["title", "device", "os", "symptoms", "cause", "resolution", "commands", "result", "note-title", "note-name", "note-content", "note-commands", "note-result", "message-title", "message-content", "quick-title", "quick-description"];
+    const attachments = state.pendingAttachmentsReady ? state.pendingAttachments : type === "message" || type === "quick" ? [] : formExistingAttachments();
+    if (!textIds.some(id => richTextToPlain(values[id] || "").trim()) && !attachments.length) {
+      if (form.dataset.draftId) discardDraft(form.dataset.draftId);
+      delete form.dataset.draftId;
+      return null;
+    }
+    const currentEditingId = type === "case" ? state.editingId : type === "message" ? state.messageEditor?.id || null : type === "quick" ? null : state.noteEditingId;
+    const editingId = form.hasAttribute("data-draft-editing-id") ? form.dataset.draftEditingId || null : currentEditingId;
+    const drafts = getDrafts();
+    const active = drafts.find(draft => draft.id === (form.dataset.draftId || state.activeDraftId) && draft.type === type && draft.editingId === editingId);
+    const existing = active || (editingId ? drafts.find(draft => draft.type === type && draft.editingId === editingId) : null);
+    const id = existing?.id || `draft-${type}-${uid()}`;
+    const draft = {
+      id, type, editingId, values, title:values.title || values["note-title"] || values["message-title"] || values["quick-title"] || "Bản nháp chưa có tiêu đề",
+      updatedAt:new Date().toISOString(), tags:[...form.querySelectorAll("#tag-editor .tag, #note-tag-editor .tag")].map(node => node.textContent.replace("×", "").trim()),
+      relatedIds:readRelatedSelection(), attachments:JSON.parse(JSON.stringify(attachments || []))
+    };
+    state.activeDraftId = id;
+    form.dataset.draftId = id;
+    form.dataset.draftType = type;
+    form.dataset.draftEditingId = editingId || "";
+    const saved = writeStoredValue(DRAFTS_KEY, [draft, ...drafts.filter(entry => entry.id !== id)]);
+    let status = form.querySelector(".draft-save-status");
+    if (!status) { status = document.createElement("p"); status.className = "draft-save-status subtle"; status.setAttribute("role", "status"); form.append(status); }
+    status.textContent = saved ? "Bản nháp đã lưu trên máy" : "Chưa lưu được bản nháp trên máy";
+    return draft;
+  }
+  function discardDraft(id) {
+    const saved = writeStoredValue(DRAFTS_KEY, getDrafts().filter(draft => draft.id !== id));
+    if (saved && state.activeDraftId === id) state.activeDraftId = null;
+    return saved;
+  }
+  function clearActiveDraft() {
+    const form = currentDraftForm();
+    const id = form?.dataset.draftId || state.activeDraftId;
+    if (id && !discardDraft(id)) return false;
+    if (form) { form.dataset.draftCleared = "true"; delete form.dataset.draftId; }
+    state.formDraft = null;
+    state.activeDraftId = null;
+    return true;
+  }
+  function resumeDraft(id) {
+    const draft = getDrafts().find(entry => entry.id === id);
+    if (!draft) { toast("Bản nháp này không còn trên máy.", "error"); return; }
+    autoCaptureDraft();
+    state.activeDraftId = id;
+    state.formDraft = draft;
+    state.pendingAttachments = JSON.parse(JSON.stringify(draft.attachments || []));
+    state.pendingAttachmentsReady = true;
+    state.messageEditor = null;
+    state.quickCapture = null;
+    if (draft.type === "message") {
+      const previous = state.notes.find(item => item.id === draft.editingId && !item.deleted);
+      state.view = "messages";
+      state.messageEditor = {...previous, id:previous?.id, title:draft.values["message-title"] || "", content:draft.values["message-content"] || "", messageGroup:draft.values["message-group"] || ""};
+    } else if (draft.type === "quick") {
+      state.view = "cases";
+      state.quickCapture = {};
+    } else if (draft.type === "case") {
+      state.view = "form";
+      state.editingId = state.cases.some(item => item.id === draft.editingId && !item.deleted) ? draft.editingId : null;
+    } else {
+      state.view = "note-form";
+      state.knowledgeMode = draft.type === "knowledge";
+      state.noteEditingId = state.notes.some(item => item.id === draft.editingId && !item.deleted) ? draft.editingId : null;
+    }
+    render();
+  }
+  function captureFormDraft() {
+    const form = currentDraftForm();
+    if (!form) return;
+    const requestedDraft = state.formDraft;
+    const activeId = state.activeDraftId;
+    const previousDraftId = form.dataset.draftId;
+    const targetType = state.quickCapture ? "quick" : state.view === "form" ? "case" : state.view === "note-form" ? state.knowledgeMode ? "knowledge" : "note" : state.view === "messages" && state.messageEditor ? "message" : null;
+    const targetEditingId = targetType === "case" ? state.editingId : targetType === "message" ? state.messageEditor?.id || null : targetType === "quick" ? null : state.noteEditingId;
+    const formType = form.dataset.draftType || draftType(form);
+    const formEditingId = form.hasAttribute("data-draft-editing-id") ? form.dataset.draftEditingId || null : targetEditingId;
+    if (formType !== targetType || formEditingId !== targetEditingId || previousDraftId && activeId !== previousDraftId) {
+      const restoringRequested = requestedDraft?.id === activeId && requestedDraft?.type === targetType && requestedDraft?.editingId === targetEditingId;
+      if (!restoringRequested) state.formDraft = null;
+      return;
+    }
+    const draft = autoCaptureDraft();
+    if (!draft) return;
+    if (requestedDraft?.id && requestedDraft.id !== draft.id) {
+      state.formDraft = requestedDraft;
+      state.activeDraftId = activeId;
+      return;
+    }
+    const sameEditor = draft.type === targetType && draft.editingId === targetEditingId && (!previousDraftId || activeId === draft.id);
+    state.formDraft = sameEditor ? draft : null;
+    if (!sameEditor) state.activeDraftId = activeId;
+  }
+  function restoreFormDraft(deferred = false) {
     if (!state.formDraft) return;
+    const form = currentDraftForm();
+    if (!form) {
+      if (!deferred) queueMicrotask(() => restoreFormDraft(true));
+      return;
+    }
+    if (state.formDraft.type && state.formDraft.type !== draftType(form)) return;
     const values = state.formDraft.values || state.formDraft;
     for (const [id, value] of Object.entries(values)) {
       const editor = document.querySelector(`[contenteditable="true"][data-rich-editor="${CSS.escape(id)}"]`);
@@ -777,7 +1583,9 @@
       document.querySelectorAll("#form-related-panel [data-link-id]").forEach(node => { node.checked = state.formDraft.relatedIds.includes(node.dataset.linkId); });
       filterRelatedOptions(document.getElementById("related-search")?.value || "");
     }
+    form.dataset.draftId = state.formDraft.id || state.activeDraftId || "";
     state.formDraft = null;
+    autoCaptureDraft();
   }
   function saveNoteForm(event) {
     event.preventDefault();
@@ -789,13 +1597,16 @@
     let savedItem; let relationChanges = [];
     if (state.noteEditingId) {
       const index = state.notes.findIndex((item) => item.id === state.noteEditingId);
-      state.notes[index] = { ...state.notes[index], ...data, attachments: data.attachmentsTouched ? data.attachments : state.notes[index].attachments || [], updatedAt: now };
+      const previous = state.notes[index];
+      const revisions = revisionsBeforeEdit(previous, data);
+      state.notes[index] = { ...previous, ...data, revisions, attachments: data.attachmentsTouched ? data.attachments : previous.attachments || [], updatedAt: now };
       savedItem = state.notes[index]; relationChanges = applyRelatedLinks(savedItem, data.linkedIds);
       state.noteSelectedId = state.noteEditingId; toast("Đã lưu thay đổi cho ghi chú.");
     } else {
       const item = { ...data, id: `note-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`, favorite: false, createdAt: now, updatedAt: now, deleted: false, attachments: data.attachments || [] };
       state.notes.unshift(item); savedItem = item; relationChanges = applyRelatedLinks(item, data.linkedIds); state.noteSelectedId = item.id; toast("Đã thêm ghi chú mới.");
     }
+    if (save()) clearActiveDraft();
     state.pendingAttachments = []; state.pendingAttachmentsReady = false; state.noteEditingId = null; state.view = "notes"; save(); render();
     syncRelatedChanges(relationChanges);
     if (!relationChanges.includes(savedItem)) syncItem("upsertNote", savedItem);
@@ -866,7 +1677,56 @@
     const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" }); const url = URL.createObjectURL(blob); const link = document.createElement("a"); link.href = url; link.download = `it-case-notes-backup-${new Date().toISOString().slice(0, 10)}.json`; link.click(); URL.revokeObjectURL(url); toast("Đã xuất bản sao dữ liệu.");
   }
   function importData(file) {
-    const reader = new FileReader(); reader.onload = () => { try { const payload = JSON.parse(reader.result); if (!Array.isArray(payload.cases) || !Array.isArray(payload.categories)) throw new Error("invalid"); state.cases = payload.cases; state.notes = Array.isArray(payload.notes) ? payload.notes : []; state.categories = payload.categories; state.categoryIcons = payload.categoryIcons || {}; state.customTemplates = payload.customTemplates ?? null; state.purgedIds = new Set(); state.selectedId = state.cases.find((item) => !item.deleted)?.id || null; state.noteSelectedId = state.notes.find((item) => !item.deleted)?.id || null; save(); saveConfiguration(); render(); syncAllToCloud().then(() => toast("Đã khôi phục và đồng bộ dữ liệu lên Google Sheet.")).catch((error) => toast(`Đã khôi phục cục bộ nhưng đồng bộ thất bại: ${error.message}`, "error")); } catch { toast("File sao lưu không đúng định dạng IT Case Notes.", "error"); } }; reader.readAsText(file);
+    const reader = new FileReader();
+    reader.onload = async () => {
+      let payload;
+      try {
+        payload = JSON.parse(reader.result);
+        if (!Array.isArray(payload.cases) || !Array.isArray(payload.categories) || !payload.categories.every(name => typeof name === "string")) throw new Error("invalid");
+        if (payload.notes !== undefined && !Array.isArray(payload.notes)) throw new Error("invalid");
+        const items = [...payload.cases, ...(payload.notes || [])];
+        if (!items.every(item => item && typeof item.id === "string" && item.id && typeof item.title === "string" && (item.attachments === undefined || Array.isArray(item.attachments)))) throw new Error("invalid");
+        if (new Set(items.map(item => item.id)).size !== items.length) throw new Error("invalid");
+      } catch {
+        toast("File sao lưu không đúng định dạng IT Case Notes.", "error");
+        return;
+      }
+      autoCaptureDraft();
+      const previous = {cases:state.cases, notes:state.notes, categories:state.categories, categoryIcons:state.categoryIcons, customTemplates:state.customTemplates, purgedIds:state.purgedIds, selectedId:state.selectedId, noteSelectedId:state.noteSelectedId, pending:[...pendingSync]};
+      const now = new Date().toISOString();
+      const normalize = item => ({...decodeExtendedItem({...item, attachments:item.attachments || []}), category:item.category || "Khác", tags:Array.isArray(item.tags) ? item.tags : [], createdAt:item.createdAt || now, updatedAt:now});
+      state.cases = payload.cases.map(normalize);
+      state.notes = (payload.notes || []).map(normalize).filter(item => item.id !== "itcn-settings-v1");
+      state.categories = [...new Set([...payload.categories, ...[...state.cases, ...state.notes].map(item => item.category), "Khác"])];
+      state.categoryIcons = payload.categoryIcons && typeof payload.categoryIcons === "object" && !Array.isArray(payload.categoryIcons) ? payload.categoryIcons : {};
+      state.customTemplates = Array.isArray(payload.customTemplates) ? payload.customTemplates : null;
+      state.purgedIds = new Set();
+      state.selectedId = state.cases.find(item => !item.deleted)?.id || null;
+      state.noteSelectedId = state.notes.find(item => !item.deleted)?.id || null;
+      pendingSync.clear();
+      const enqueue = (action, item) => {
+        const request = action === "upsertCategory" ? {action, name:item.name} : {action, item};
+        pendingSync.set(`${action}:${item.id || item.name}`, {...request, queueId:uid(), queuedAt:Date.now()});
+      };
+      for (const name of state.categories) enqueue("upsertCategory", {name});
+      for (const item of state.cases) enqueue("upsertCase", item);
+      for (const item of state.notes) enqueue("upsertNote", item);
+      enqueue("upsertNote", {id:"itcn-settings-v1", kind:"configuration", title:"Thiết lập ứng dụng", deleted:true, attachments:[], createdAt:now, updatedAt:now, configuration:{categories:state.categories, categoryIcons:state.categoryIcons, templates:state.customTemplates}});
+      if (!save({replace:true})) {
+        Object.assign(state, {cases:previous.cases, notes:previous.notes, categories:previous.categories, categoryIcons:previous.categoryIcons, customTemplates:previous.customTemplates, purgedIds:previous.purgedIds, selectedId:previous.selectedId, noteSelectedId:previous.noteSelectedId});
+        pendingSync.clear();
+        for (const [key, request] of previous.pending) pendingSync.set(key, request);
+        updateSync("Chưa lưu được trên máy");
+        toast("Chưa thể khôi phục vì không lưu được dữ liệu trên máy. Hãy giữ file sao lưu và thử lại sau.", "error");
+        return;
+      }
+      render();
+      updateSync("Đã lưu trên máy · Chờ đồng bộ");
+      await flushPendingSync();
+      toast(pendingSync.size ? "Đã khôi phục trên máy. Dữ liệu đang chờ đồng bộ." : "Đã khôi phục và đồng bộ dữ liệu lên Google Sheet.");
+    };
+    reader.onerror = () => toast("Không đọc được file sao lưu.", "error");
+    reader.readAsText(file);
   }
 
   let caseSelectionTimer = null;
@@ -981,11 +1841,13 @@
     if (messageButton) {
       const item = state.notes.find(entry => entry.kind === "message" && entry.id === messageButton.dataset.messageId);
       const operation = messageButton.dataset.messageAction;
-      if (operation === "new") { state.messageEditor = {title:"", content:""}; state.messagePopupId = null; }
+      if (document.getElementById("message-form")) autoCaptureDraft();
+      if (operation === "new") { state.activeDraftId = null; state.formDraft = null; state.messageEditor = {title:"", content:""}; state.messagePopupId = null; }
       if (operation === "cancel") state.messageEditor = null;
       if (operation === "open" && item) { state.messagePopupId = item.id; state.messageEditor = null; }
       if (operation === "edit" && item) { state.messageEditor = {...item}; state.messagePopupId = null; }
       if (operation === "copy" && item) { copyMessageContent(item); return; }
+      if (operation === "pin" && item) { item.pinned = !item.pinned; item.updatedAt = new Date().toISOString(); save(); syncItem("upsertNote", item); }
       if (operation === "delete" && item) {
         if (!confirm(`Xóa sổ note “${item.title}”?`)) return;
         item.deleted = true; item.updatedAt = new Date().toISOString(); state.messagePopupId = null;
@@ -1141,9 +2003,11 @@
       if (!title) { toast("Vui lòng nhập tiêu đề sổ note.", "error"); return; }
       const now = new Date().toISOString();
       const previous = state.notes.find(item => item.kind === "message" && item.id === state.messageEditor?.id);
-      const item = {...previous, id:previous?.id || `message-${uid()}`, kind:"message", title, content:sanitizeRichHtml(formFieldValue("message-content")), category:"Lời nhắn", noteName:title, createdAt:previous?.createdAt || now, updatedAt:now, deleted:false, favorite:false, attachments:[]};
+      const item = {...previous, id:previous?.id || `message-${uid()}`, kind:"message", title, content:sanitizeRichHtml(formFieldValue("message-content")), messageGroup:document.getElementById("message-group").value.trim(), pinned:Boolean(previous?.pinned), category:"Lời nhắn", noteName:title, createdAt:previous?.createdAt || now, updatedAt:now, deleted:false, favorite:false, attachments:[]};
+      item.revisions = previous ? revisionsBeforeEdit(previous, item) : [];
       if (previous) Object.assign(previous, item); else state.notes.unshift(item);
-      state.messageEditor = null; save(); render(); syncItem("upsertNote", item); toast("Đã lưu sổ note."); return;
+      if (save()) clearActiveDraft();
+      state.messageEditor = null; render(); syncItem("upsertNote", item); toast("Đã lưu sổ note."); return;
     }
     if (event.target.id === "case-form") saveForm(event);
     if (event.target.id === "note-form") saveNoteForm(event);
@@ -1168,6 +2032,52 @@
       state.editor = null; saveConfiguration(); render(); toast('Đã lưu thiết lập.');
     }
   });
+  document.addEventListener("input", event => {
+    if (event.target.closest("#quick-case-form, #case-form, #note-form, #message-form")) autoCaptureDraft();
+  }, true);
+  document.addEventListener("change", event => {
+    if (event.target.closest("#quick-case-form, #case-form, #note-form, #message-form")) autoCaptureDraft();
+  }, true);
+  document.addEventListener("click", event => {
+    if (currentDraftForm()) autoCaptureDraft();
+    const action = event.target.closest("[data-action]")?.dataset.action;
+    if (["add-case", "add-note"].includes(action)) state.activeDraftId = null;
+    queueMicrotask(() => {
+      const form = currentDraftForm();
+      if (form?.dataset.draftId) autoCaptureDraft();
+    });
+  }, true);
+  document.addEventListener("submit", event => {
+    if (!["quick-case-form", "case-form", "note-form", "message-form"].includes(event.target.id)) return;
+    autoCaptureDraft();
+  }, true);
+  window.addEventListener("pagehide", () => { autoCaptureDraft(); save(); });
+  window.addEventListener("online", () => {
+    clearTimeout(retryTimer);
+    retryTimer = null;
+    retryDelay = 5000;
+    hydrateFromCloud();
+  });
+  window.addEventListener("offline", () => updateSync("Ngoại tuyến · Đã lưu trên máy"));
+  window.addEventListener("storage", event => {
+    if (event.key !== WORKSPACE_KEY || !event.newValue) return;
+    const incoming = readStoredValue(WORKSPACE_KEY, {});
+    captureFormDraft();
+    mergePersistedWorkspace();
+    const pendingConfiguration = pendingSync.get("upsertNote:itcn-settings-v1")?.item?.configuration;
+    const configuration = pendingConfiguration || incoming;
+    if (Array.isArray(configuration.categories)) state.categories = configuration.categories;
+    if (configuration.categoryIcons) state.categoryIcons = configuration.categoryIcons;
+    if ("templates" in configuration || "customTemplates" in configuration) state.customTemplates = configuration.templates ?? configuration.customTemplates ?? null;
+    render();
+    updateSync(pendingSync.size ? "Đã lưu trên máy · Chờ đồng bộ" : cloudState.status);
+    scheduleSyncRetry();
+  });
   save(); render();
   hydrateFromCloud();
+  if ("serviceWorker" in navigator && /^https?:$/.test(location.protocol)) {
+    navigator.serviceWorker.register("./sw.js").catch(error => {
+      console.warn("Chưa lưu được giao diện để mở ngoại tuyến", error.message);
+    });
+  }
 })();

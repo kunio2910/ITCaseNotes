@@ -20,8 +20,32 @@
 
 Kiến thức dùng sheet Notes hiện có và được phân loại bằng `kind=knowledge`. Các trường mở rộng `kind`, `verifiedAt`, `linkedIds` được đóng gói trong một phần tử `type=itcn-metadata`, `version=1` của cột JSON `attachments`. Ứng dụng tách phần tử này khỏi ảnh/tệp khi đọc dữ liệu. Cách này không yêu cầu thay đổi header hoặc triển khai lại Apps Script; không chỉnh sửa/xóa phần tử metadata bằng tay trong Sheet. Các file JSON sao lưu vẫn chứa trường mở rộng trực tiếp trên đối tượng.
 
+## Không gian làm việc
+
+- Thanh tìm kiếm chung hỗ trợ Case, Ghi chú, Kiến thức và Lời nhắn. Dùng Ctrl/Cmd + K để mở tìm kiếm, lọc loại nội dung, danh mục hoặc kiểm chứng. Từ khóa khớp được tô sáng, kể cả khi nhập không dấu. Có thể đặt tên, lưu, mở và xóa bộ lọc thường dùng trên trình duyệt.
+- Nút Ghi nhanh tạo case đang xác minh từ tiêu đề, danh mục và mô tả. Dán ảnh chụp màn hình bằng Ctrl + V trong biểu mẫu nhanh hoặc biểu mẫu case/ghi chú, hoặc chọn tệp ảnh.
+- Case, ghi chú, kiến thức và lời nhắn có bản nháp tự lưu trên trình duyệt. Khu vực Tiếp tục công việc cho phép mở lại hoặc xóa bản nháp, đồng thời mở nhanh case đang xác minh.
+- Dữ liệu đã tải và hàng chờ đồng bộ được lưu trên trình duyệt để phục hồi sau khi tải lại. Thay đổi chưa đồng bộ được giữ khi tải dữ liệu từ Sheet. Ứng dụng thử lại khi có mạng hoặc qua nút đồng bộ trên thanh công cụ. Trạng thái lưu được hiển thị cho từng bản ghi.
+- Khi chạy qua HTTPS hoặc localhost, giao diện được lưu ngoại tuyến bằng service worker sau lần mở có mạng. Có thể tải lại ứng dụng khi mất mạng sau khi bộ nhớ đệm được chuẩn bị.
+- Chế độ Danh sách gọn rút gọn phần mô tả trong danh sách case và ghi chú. Trên điện thoại, bộ lọc mở qua nút Bộ lọc và các mục Kiến thức, Yêu thích, Thiết lập, Cài đặt nằm trong menu Thêm. Chạm một case để mở trang chi tiết.
+
+## Mẫu lời nhắn
+
+- Tìm tiêu đề/nội dung không dấu, lọc theo nhóm và ghim sổ thường dùng lên đầu. Có thể chuyển giữa thẻ sổ và danh sách, mở sổ để xem tiêu đề đầy đủ.
+- Khi tạo hoặc sửa sổ, nhập tên nhóm hoặc chọn nhóm có sẵn. Nội dung hỗ trợ biến như `{Tên người nhận}`, `{Thiết bị}`, `{Thời gian}` hoặc tên trường tùy chọn trong dấu ngoặc nhọn.
+- Bấm Sao chép trên mẫu có biến để điền các trường và xem trước. Nội dung sao chép là văn bản đã thay biến.
+
+## Tiến độ và hướng dẫn
+
+- Checklist trong case nhớ trạng thái từng bước, kể cả các bước có cùng nội dung. Nhật ký xử lý lưu thời gian, thao tác đã thử và kết quả.
+- Lịch sử chỉnh sửa lưu tối đa 15 phiên bản nội dung cho một bản ghi. Có thể xem phần khác nhau và khôi phục nội dung. Tệp đính kèm hiện tại được giữ khi khôi phục phiên bản.
+- Nút Xuất hướng dẫn ở chi tiết case/ghi chú cho chọn nội dung, lệnh, hình ảnh và nhật ký. Có thể tải Markdown hoặc mở hộp thoại in của trình duyệt để in/lưu PDF.
+- Tiến độ, nhật ký, phiên bản, nhóm lời nhắn và trạng thái ghim dùng cùng metadata trong cột attachments để tương thích Apps Script hiện tại. Bản nháp và bộ lọc đã lưu thuộc từng trình duyệt.
+
 ## Kiểm thử
 
 `node --check app.js` và `node tests/workspace-features.cjs`.
+
+`node tests/development-features.cjs` kiểm tra các luồng nâng cấp bằng Chromium và API giả lập, gồm ngoại tuyến, bản nháp, tìm kiếm, mẫu lời nhắn, tiến độ, lịch sử, xuất hướng dẫn và giao diện điện thoại.
 
 Kiểm thử giao diện dùng Edge headless và Playwright trong runtime Codex trên máy hiện tại; API được giả lập, không ghi dữ liệu thật lên Google Sheet.
