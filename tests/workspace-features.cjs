@@ -1,8 +1,8 @@
-const { chromium } = require('C:/Users/le.tt/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/playwright');
+const { chromium } = require("playwright");
 const path = require('node:path');
 const assert = require('node:assert/strict');
 (async () => {
-  const browser = await chromium.launch({headless:true, channel:'msedge'});
+  const browser = await chromium.launch({headless:true, executablePath: process.env.CHROMIUM_PATH});
   const page = await browser.newPage({viewport:{width:1280,height:900}});
   const errors=[]; page.on('pageerror', error => errors.push(error.message));
   await page.route('https://itcn.test/**', route => route.fulfill({body:'<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"></head><body><div id="app" class="app-shell"></div><div id="toast-region"></div></body></html>'}));
@@ -33,6 +33,15 @@ const assert = require('node:assert/strict');
   assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('it-case-notes-preferences-v1') || '{}').notes),undefined);
   assert.equal(await page.locator('.page-heading').count(),0);
   assert.equal(await page.locator('.utility-bar [data-action="add-case"]').count(),1);
+  await page.locator(".case-toolbar").waitFor();
+  assert.equal(await page.locator(".case-toolbar select[aria-label]").count(), 3);
+  const density = page.locator(".list-panel .density-toggle");
+  const summary = page.locator("[data-select-case] .case-card-summary").first();
+  await summary.waitFor();
+  await density.click();
+  assert.equal(await summary.isVisible(), false);
+  await density.click();
+  await summary.waitFor();
   await page.locator('[data-review-key="cases"]').click();
   assert.equal(await page.locator('#case-detail-panel').isVisible(),false);
   assert.equal(await page.evaluate(() => localStorage.getItem('itcn-panel-cases')),'closed');

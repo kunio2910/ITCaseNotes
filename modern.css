@@ -603,3 +603,14 @@ kbd { flex-shrink: 0; padding: 2px 6px; border: 1px solid var(--line); border-ra
   .search-filter-bar > label { flex-basis: 100%; }
   .save-search-form input { flex-basis: 100%; }
 }
+
+/* Keep the case list controls compact without shrinking touch targets. */
+.case-toolbar { padding: 14px 16px; }
+.case-toolbar .filters { margin-top: 10px; gap: 8px; }
+.case-toolbar + .result-count { padding: 8px 16px; }
+.case-toolbar ~ .case-list .case-card-meta { flex-wrap: wrap; }
+@media (min-width: 901px) {
+  :where(.list-panel:not(.is-compact)) > .case-toolbar ~ .case-list .case-card { padding: 14px 16px; }
+  .case-toolbar ~ .case-list .case-card:hover { transform: none; }
+  .case-toolbar ~ .case-list .case-card-summary { margin-block: 6px; }
+}

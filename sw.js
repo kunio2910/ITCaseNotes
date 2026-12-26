@@ -1,10 +1,10 @@
-const CACHE_NAME = "it-case-notes-workspace-20261212-v1";
+const CACHE_NAME = "it-case-notes-workspace-20261212-ui2-v1";
 const APP_ASSETS = [
   "./",
   "./index.html",
-  "./app.js?v=workspace-20261212",
+  "./app.js?v=workspace-20261212-ui2",
   "./styles.css?v=setup-20261023",
-  "./modern.css?v=workspace-20261212"
+  "./modern.css?v=workspace-20261212-ui2"
 ];
 
 self.addEventListener("install", event => {
